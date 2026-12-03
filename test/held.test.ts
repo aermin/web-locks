@@ -30,13 +30,14 @@ describe("Web Locks API: Lock held until callback result resolves", () => {
 
     const order: string[] = [];
 
-    webLocks.request(sourceName, (lock) => {
+    const first = webLocks.request(sourceName, (lock) => {
       granted(lock);
       return lock_release_promise;
     });
     await lock_granted_promise;
 
     await Promise.all([
+      first,
       sleep(50).then(() => {
         order.push("1st lock released");
         resolve();
@@ -61,22 +62,24 @@ describe("Web Locks API: Lock held until callback result resolves", () => {
 
     // Lock is held until this is rejected.
     let reject: any;
-    const lock_release_promise = new Promise((r) => {
+    const lock_release_promise = new Promise((_, r) => {
       reject = r;
     });
 
     const order: string[] = [];
 
-    webLocks.request(sourceName, (lock) => {
+    const first = webLocks.request(sourceName, (lock) => {
       granted(lock);
       return lock_release_promise;
     });
     await lock_granted_promise;
 
+    const reason = new Error("callback failed");
     await Promise.all([
+      expect(first).rejects.toBe(reason),
       sleep(50).then(() => {
         order.push("reject");
-        reject(new Error("this uncaught rejection is expected"));
+        reject(reason);
       }),
       webLocks.request(sourceName, () => {
         order.push("2nd lock granted");

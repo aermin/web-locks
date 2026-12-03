@@ -52,7 +52,6 @@ describe("Web Locks API: Mixed Modes", () => {
   });
 
   test("Releasing a queued shared lock preserves holders of other resources", async () => {
-    jest.useFakeTimers();
     const webLocks = createWebLocksInstance();
     const name = generateRandomId();
     const otherName = generateRandomId();
@@ -68,12 +67,11 @@ describe("Web Locks API: Mixed Modes", () => {
     const c = webLocks.request(name, exclusive);
     const d = webLocks.request(otherName, () => other.promise);
     const stateAfterA = a.then(() => webLocks.query());
-    const requests = Promise.allSettled([initial, a, b, c, d]);
+    const requests = Promise.all([initial, a, b, c, d]);
 
     blocker.resolve();
     first.resolve();
     try {
-      await jest.advanceTimersByTimeAsync(1000);
       const { held } = await stateAfterA;
       expect(
         held.filter((lock) => lock.name === name).map((lock) => lock.mode)
@@ -83,10 +81,25 @@ describe("Web Locks API: Mixed Modes", () => {
     } finally {
       second.resolve();
       other.resolve();
-      await jest.advanceTimersByTimeAsync(1000);
       await requests;
     }
     expect(exclusive).toHaveBeenCalledTimes(1);
+  });
+
+  test("A queued shared request releases its lock before delivering a callback error", async () => {
+    const webLocks = createWebLocksInstance();
+    const name = generateRandomId();
+    const gate = defer();
+    const blocker = webLocks.request(name, () => gate.promise);
+    const failure = new Error("reader failed");
+    const reader = webLocks.request(name, { mode: "shared" }, () => {
+      throw failure;
+    });
+    gate.resolve();
+    await expect(reader).rejects.toBe(failure);
+    const { held } = await webLocks.query();
+    expect(held.some((lock) => lock.name === name)).toBe(false);
+    await blocker;
   });
 
   test("Cleaning a stale client preserves the exclusive request while another client holds a shared lock", async () => {
