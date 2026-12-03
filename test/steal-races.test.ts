@@ -96,7 +96,7 @@ describe("Web Locks API: steal notification races", () => {
     const notification = writeRemoteHeldLocks([...otherHeld, grant]);
 
     try {
-      await jest.advanceTimersByTimeAsync(2000);
+      await jest.advanceTimersByTimeAsync(2001);
       expect(replacement).toHaveBeenCalledTimes(1);
       window.dispatchEvent(notification);
       await jest.advanceTimersByTimeAsync(0);

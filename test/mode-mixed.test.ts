@@ -129,6 +129,7 @@ describe("Web Locks API: Mixed Modes", () => {
     } finally {
       stale.resolve();
       active.resolve();
+      await jest.advanceTimersByTimeAsync(1);
       await requests;
     }
     expect(exclusive).toHaveBeenCalledTimes(1);

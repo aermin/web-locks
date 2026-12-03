@@ -476,7 +476,15 @@ export class LockManager {
   ) {
     this._pushToHeldLockSet(request, currentHeldLockSet);
 
-    // give sync aborts a chance to be processed first
+    await this._runHeldLockCallback(request, resolveWithCB);
+  }
+
+  // 回调运行期间持续监听抢占，使 request() 可以在回调结束前拒绝。
+  private async _runHeldLockCallback(
+    request: Request,
+    resolveWithCB: ResolveWithCallback
+  ) {
+    // 两种授予路径都按任务顺序调用回调，避免排队的请求抢在已授予的异名锁之前。
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     // ignore any further attempts to abort the request
@@ -487,14 +495,6 @@ export class LockManager {
       return request.reject(this._getAbortError(request.signal));
     }
 
-    await this._runHeldLockCallback(request, resolveWithCB);
-  }
-
-  // 回调运行期间持续监听抢占，使 request() 可以在回调结束前拒绝。
-  private _runHeldLockCallback(
-    request: Request,
-    resolveWithCB: ResolveWithCallback
-  ) {
     // 抢占后的回调仍可执行。心跳回收的客户端不能凭旧授予通知开始操作资源。
     const canRunCallback = () => {
       if (this._isInHeldLockSet(request.uuid)) return true;
