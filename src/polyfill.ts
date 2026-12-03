@@ -36,7 +36,8 @@ type LockGrantedCallback = (lock?: Lock | null) => Promise<any> | any;
 
 type ResolveWithCallback = (
   lock: Lock | null,
-  release?: () => void
+  release?: () => void,
+  canRunCallback?: () => boolean
 ) => Promise<void>;
 
 export type LockInfo = Lock & {
@@ -455,9 +456,10 @@ export class LockManager {
     resolve: (value?: unknown) => void,
     reject: (reason?: any) => void
   ): ResolveWithCallback {
-    return (lock, release) =>
+    return (lock, release, canRunCallback) =>
       Promise.resolve()
         .then(async () => {
+          if (canRunCallback && !canRunCallback()) return;
           try {
             return await cb(lock);
           } finally {
@@ -493,22 +495,33 @@ export class LockManager {
     request: Request,
     resolveWithCB: ResolveWithCallback
   ) {
-    const rejectIfStolen = () => {
-      if (!this._isInHeldLockSet(request.uuid)) {
-        unsubscribe();
+    // 抢占后的回调仍可执行。心跳回收的客户端不能凭旧授予通知开始操作资源。
+    const canRunCallback = () => {
+      if (this._isInHeldLockSet(request.uuid)) return true;
+
+      unsubscribe();
+      if (this._getClientIds().includes(request.clientId)) {
         this._handleHeldLockBeSteal(request);
+        return true;
       }
+      request.reject(
+        new DOMException("The lock's client expired.", "AbortError")
+      );
+      return false;
     };
     const unsubscribe = onStorageChange(
       STORAGE_KEYS.HELD_LOCK_SET,
-      rejectIfStolen
+      canRunCallback
     );
-    rejectIfStolen();
 
-    return resolveWithCB({ name: request.name, mode: request.mode }, () => {
-      unsubscribe();
-      this._updateHeldAndRequestLocks(request);
-    });
+    return resolveWithCB(
+      { name: request.name, mode: request.mode },
+      () => {
+        unsubscribe();
+        this._updateHeldAndRequestLocks(request);
+      },
+      canRunCallback
+    );
   }
 
   private _handleHeldLockBeSteal(request: Request) {
@@ -614,24 +627,21 @@ export class LockManager {
 
   private _cleanUnliveClientLocks() {
     const uniqueClientIds = [...new Set(this._getClientIds())];
-    if (!uniqueClientIds.length) {
-      this._storeClientIds([]);
-      return;
-    }
+    const expiredClientIds = new Set(
+      uniqueClientIds.filter((clientId) => {
+        const timeStamp = getStorageItem(clientId);
+        return !timeStamp || Date.now() - Number(timeStamp) > 3100;
+      })
+    );
+    if (!expiredClientIds.size) return;
 
-    const aliveClientIds: string[] = [];
-    uniqueClientIds.forEach((clientId) => {
-      const timeStamp = getStorageItem(clientId);
-      // if unlive
-      if (!timeStamp || Date.now() - Number(timeStamp) > 3100) {
-        removeStorageItem(clientId);
-        this._cleanClientLocksByClientId(clientId);
-      } else {
-        aliveClientIds.push(clientId);
-      }
+    // 先注销过期客户端，随后发布的持有集合变更才能与显式抢占区分开。
+    this._storeClientIds(
+      uniqueClientIds.filter((clientId) => !expiredClientIds.has(clientId))
+    );
+    expiredClientIds.forEach((clientId) => {
+      removeStorageItem(clientId);
+      this._cleanClientLocksByClientId(clientId);
     });
-    if (JSON.stringify(uniqueClientIds) !== JSON.stringify(aliveClientIds)) {
-      this._storeClientIds(aliveClientIds);
-    }
   }
 }

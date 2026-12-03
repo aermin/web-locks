@@ -1,8 +1,10 @@
+import { HeartBeat } from "../src/heartBeat";
 import {
   createWebLocksInstance,
   defer,
   generateRandomId,
   LockInfo,
+  LockManager,
   neverSettledPromise,
 } from "./helpers";
 
@@ -65,6 +67,46 @@ describe("Web Locks API: steal notification races", () => {
     expect(error).toBeInstanceOf(DOMException);
     expect(error).toHaveProperty("name", "AbortError");
     expect(callback).toHaveBeenCalledTimes(1);
+  });
+
+  test("A delayed grant cannot start a callback after heartbeat cleanup", async () => {
+    const active = createWebLocksInstance();
+    jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
+    const stale = new LockManager();
+    const name = generateRandomId();
+    const replace = defer();
+    const replacement = jest.fn(() => replace.promise);
+    const callback = jest.fn(() => neverSettledPromise);
+    const remoteLock: LockInfo = {
+      name,
+      mode: "exclusive",
+      clientId: "remote-client",
+      uuid: generateRandomId(),
+    };
+    const otherHeld = (await active.query()).held;
+    writeRemoteHeldLocks([...otherHeld, remoteLock]);
+    const result = stale.request(name, callback).catch((error) => error);
+    const next = active.request(name, replacement);
+    const { pending } = await active.query();
+    const grant = pending.find((lock) => lock.name === name)!;
+    const queueKey = "$navigator.locks-requestQueueMap";
+    const queues = JSON.parse(localStorage.getItem(queueKey)!);
+    queues[name] = queues[name].slice(1);
+    localStorage.setItem(queueKey, JSON.stringify(queues));
+    const notification = writeRemoteHeldLocks([...otherHeld, grant]);
+
+    try {
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(replacement).toHaveBeenCalledTimes(1);
+      window.dispatchEvent(notification);
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(await result).toHaveProperty("name", "AbortError");
+      expect(callback).not.toHaveBeenCalled();
+    } finally {
+      replace.resolve();
+      await next;
+    }
   });
 
   test.each(["fulfills", "rejects"])(
