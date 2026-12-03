@@ -64,4 +64,67 @@ describe("Web Locks API: Mixed Modes", () => {
       expect(lock?.mode).toEqual("exclusive");
     });
   });
+
+  test.each([false, true])(
+    "Releasing one shared lock preserves other locks (queued: %s)",
+    async (queued) => {
+      jest.useFakeTimers();
+      try {
+        const webLocks = createWebLocksInstance();
+        const queueName = queued ? "queued-readers" : "immediate-readers";
+        const syncName = `${queueName}-sync`;
+        let releaseFirst!: () => void;
+        let releaseOthers!: () => void;
+        const firstWork = new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        const otherWork = new Promise<void>((resolve) => {
+          releaseOthers = resolve;
+        });
+
+        if (queued) {
+          // Both readers will be granted from the queue when this lock ends.
+          void webLocks.request(queueName, () => {});
+        }
+        const firstReader = webLocks.request(
+          queueName,
+          { mode: "shared" },
+          () => firstWork
+        );
+        const secondReader = webLocks.request(
+          queueName,
+          { mode: "shared" },
+          () => otherWork
+        );
+        const independentLock = webLocks
+          .request(syncName, () => otherWork)
+          .catch((error) => error);
+        const writer = webLocks.request(queueName, (lock) => lock?.mode);
+        await jest.advanceTimersByTimeAsync(0);
+
+        releaseFirst();
+        await jest.advanceTimersByTimeAsync(1000);
+        await firstReader;
+        const { held, pending } = await webLocks.query();
+
+        releaseOthers();
+        await jest.advanceTimersByTimeAsync(1000);
+        await secondReader;
+
+        expect(held.filter(({ name }) => name === queueName)).toMatchObject([
+          { mode: "shared" },
+        ]);
+        expect(held).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ name: syncName, mode: "exclusive" }),
+          ])
+        );
+        expect(pending).toMatchObject([{ name: queueName, mode: "exclusive" }]);
+        await expect(independentLock).resolves.toBeUndefined();
+        await expect(writer).resolves.toBe("exclusive");
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+  );
 });
