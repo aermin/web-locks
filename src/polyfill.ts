@@ -220,7 +220,15 @@ export class LockManager {
       const requestLockQueueMap = this._requestLockQueueMap();
       const requestLockQueue = requestLockQueueMap[request.name] || [];
       const [firstRequestLock, ...restRequestLocks] = requestLockQueue;
-      if (firstRequestLock) {
+      if (
+        firstRequestLock &&
+        !heldLockSet.some(
+          (lock) =>
+            lock.name === request.name &&
+            (lock.mode === LOCK_MODE.EXCLUSIVE ||
+              firstRequestLock.mode === LOCK_MODE.EXCLUSIVE)
+        )
+      ) {
         if (
           firstRequestLock.mode === LOCK_MODE.EXCLUSIVE ||
           restRequestLocks.length === 0
@@ -535,33 +543,16 @@ export class LockManager {
           this._handleHeldLockBeSteal(request);
         }
 
-        if (request.mode === LOCK_MODE.EXCLUSIVE) {
-          this._updateHeldAndRequestLocks(request);
-        } else if (request.mode === LOCK_MODE.SHARED) {
-          await this._handleSharedLockFromListener(request);
+        if (request.mode === LOCK_MODE.SHARED) {
+          // Stagger concurrent releases of shared locks.
+          await sleep(Math.floor(Math.random() * 1000));
         }
+        this._updateHeldAndRequestLocks(request);
         return true;
       }
       return false;
     };
     onStorageChange(STORAGE_KEYS.HELD_LOCK_SET, listener);
-  }
-
-  private async _handleSharedLockFromListener(request: Request) {
-    // handle the issue when the shared locks release at the same time
-    await sleep(Math.floor(Math.random() * 1000));
-    const otherUnreleasedSharedHeldLocks = this._heldLockSet().filter(
-      (lock) =>
-        lock.name === request.name &&
-        lock.uuid !== request.uuid &&
-        lock.mode === LOCK_MODE.SHARED
-    );
-    if (otherUnreleasedSharedHeldLocks.length) {
-      this._storeHeldLockSet(otherUnreleasedSharedHeldLocks);
-      // this._handleSharedLocksRelease(request);
-    } else {
-      this._updateHeldAndRequestLocks(request);
-    }
   }
 
   // private _handleSharedLocksRelease(request: Request) {
