@@ -9,13 +9,17 @@
 
 </h3>
 
-a [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) polyfill, work when the browser does not support web lock API: `navigator.lock`, resolve the browser compatibility issue.
+This [Web Locks API](https://www.w3.org/TR/web-locks/) polyfill installs `navigator.locks` in a browser window only when the native API is absent. It supports `request()` and `query()` across windows that share a storage partition. Workers and storage buckets are outside its scope.
 
-- implement features according to [Web Locks API Specification](https://wicg.github.io/web-locks/)
+## Storage and upgrades
 
-- implement the unit test according to [web-platform-test](https://github.com/web-platform-tests/wpt/tree/master/web-locks)
+The polyfill requires writable IndexedDB and localStorage. IndexedDB transactions update the held locks and request queue together. localStorage carries change notifications and client heartbeats. A suspended page that stops sending heartbeats can lose its locks.
 
-- implement all the features of [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API)
+If IndexedDB is unavailable or fails to open, `request()` and `query()` reject. An open request that stays pending for 10 seconds rejects with `TimeoutError`. There is no localStorage-only fallback. Pages with native Web Locks do not use either store through this package.
+
+Before upgrading from a localStorage-only release such as 0.9.1, let ongoing work finish, close the old pages and load the new version in every tab and frame. Older pages cannot see locks in IndexedDB. A new page rejects requests and queries with `InvalidStateError` if it detects a recent legacy heartbeat or a legacy held or pending lock. It cannot stop an older page that starts later. Make sure cached bundles are updated too.
+
+If a crashed legacy page left lock records behind, first verify that **all** old pages have stopped. Only then remove the stale `$navigator.locks-heldLockSet` and `$navigator.locks-requestQueueMap` entries from that origin's localStorage. The polyfill does not delete or import legacy locks.
 
 ## Installation
 

@@ -1,6 +1,35 @@
-import { createWebLocksInstance, generateRandomId, sleep } from "./helpers";
+import { HeartBeat } from "../src/heartBeat";
+import { createWebLocksInstance, defer, generateRandomId } from "./helpers";
 
 describe("Web Locks API: ifAvailable option", () => {
+  test("ifAvailable can acquire a stale client's lock before the next heartbeat", async () => {
+    jest.useFakeTimers();
+    // 模拟持有者退出但没触发 pagehide，在新页面启动前不会有客户端回收锁。
+    jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
+    jest.spyOn(HeartBeat.prototype, "detect").mockImplementationOnce(() => {});
+    const stale = createWebLocksInstance();
+    const release = defer();
+    const result = stale
+      .request("x", () => release.promise)
+      .catch((error) => error);
+    expect((await stale.query()).held).toHaveLength(1);
+    await jest.advanceTimersByTimeAsync(4000);
+
+    const active = createWebLocksInstance();
+    try {
+      const next = await active.request(
+        "x",
+        { ifAvailable: true },
+        (lock) => lock
+      );
+      expect(next).toEqual({ name: "x", mode: "exclusive" });
+      expect(await result).toMatchObject({ name: "AbortError" });
+    } finally {
+      release.resolve();
+      await result;
+    }
+  });
+
   test("Lock request with ifAvailable - lock available", async () => {
     const webLocks = createWebLocksInstance();
     const sourceName = generateRandomId();

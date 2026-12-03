@@ -1,105 +1,81 @@
 import { HeartBeat } from "../src/heartBeat";
+import * as storage from "../src/localStorageSubscribe";
 import {
   createWebLocksInstance,
   defer,
   generateRandomId,
-  LockInfo,
-  LockManager,
   neverSettledPromise,
+  sleep,
 } from "./helpers";
 
-// 远端写入先更新共享存储，storage 事件由测试稍后派发，复现跨窗口通知延迟。
-function writeRemoteHeldLocks(held: LockInfo[]) {
-  const key = "$navigator.locks-heldLockSet";
-  const oldValue = localStorage.getItem(key) ?? null;
-  const newValue = JSON.stringify(held);
-  localStorage.setItem(key, newValue);
-  return new StorageEvent("storage", {
-    key,
-    oldValue,
-    newValue,
-    storageArea: localStorage,
-  });
+// 暂存该客户端收到的通知并停用轮询，模拟其他页面已提交事务但本页尚未处理事件。
+function createDelayedClient() {
+  const events: Array<() => void> = [];
+  const subscribe = storage.onStorageChange;
+  jest
+    .spyOn(storage, "onStorageChange")
+    .mockImplementationOnce((key, cb) =>
+      subscribe(key, (value) => events.push(() => cb(value)))
+    );
+  jest.spyOn(HeartBeat.prototype, "detect").mockImplementationOnce(() => {});
+  return {
+    manager: createWebLocksInstance(),
+    replay: () => events.splice(0).forEach((notify) => notify()),
+  };
 }
 
 describe("Web Locks API: steal notification races", () => {
-  beforeEach(() => {
-    jest.useFakeTimers();
-  });
-
-  afterEach(() => {
-    window.dispatchEvent(new Event("pagehide"));
-    jest.restoreAllMocks();
-    jest.useRealTimers();
-  });
-
-  test("A grant followed by a steal rejects before either storage notification is processed", async () => {
-    const webLocks = createWebLocksInstance();
+  test("A grant followed by a steal before notification still invokes the callback once and rejects", async () => {
+    const active = createWebLocksInstance();
+    const delayed = createDelayedClient();
     const name = generateRandomId();
-    const otherHeld = (await webLocks.query()).held;
-    const remoteLock: LockInfo = {
-      name,
-      mode: "exclusive",
-      clientId: "remote-client",
-      uuid: generateRandomId(),
-    };
-    writeRemoteHeldLocks([...otherHeld, remoteLock]);
+    const release = defer();
+    const blocker = active.request(name, () => release.promise);
+    await active.query();
 
-    let error: unknown;
     const callback = jest.fn(() => neverSettledPromise);
-    webLocks.request(name, callback).catch((reason) => {
-      error = reason;
-    });
-    const queued = (await webLocks.query()).pending.find(
-      (lock) => lock.name === name
-    )!;
-    const queueKey = "$navigator.locks-requestQueueMap";
-    const queues = JSON.parse(localStorage.getItem(queueKey)!);
-    queues[name] = [];
-    localStorage.setItem(queueKey, JSON.stringify(queues));
-    const grant = writeRemoteHeldLocks([...otherHeld, queued]);
-    const steal = writeRemoteHeldLocks([...otherHeld, remoteLock]);
+    const result = delayed.manager.request(name, callback).catch((err) => err);
+    const { pending } = await delayed.manager.query();
+    expect(pending).toHaveLength(1);
 
-    window.dispatchEvent(grant);
-    window.dispatchEvent(steal);
-    await jest.advanceTimersByTimeAsync(0);
+    release.resolve();
+    await blocker;
+    expect((await active.query()).held).toEqual(pending);
+    await active.request(name, { steal: true }, () => {});
+    expect(callback).not.toHaveBeenCalled();
 
-    expect(error).toBeInstanceOf(DOMException);
-    expect(error).toHaveProperty("name", "AbortError");
+    delayed.replay();
+    expect(await result).toBeInstanceOf(DOMException);
+    expect(await result).toHaveProperty("name", "AbortError");
     expect(callback).toHaveBeenCalledTimes(1);
   });
 
   test("A delayed grant cannot start a callback after heartbeat cleanup", async () => {
+    jest.useFakeTimers();
     const active = createWebLocksInstance();
     jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
-    const stale = new LockManager();
+    const stale = createDelayedClient();
     const name = generateRandomId();
+    const release = defer();
+    const blocker = active.request(name, () => release.promise);
+    await active.query();
+
+    const callback = jest.fn(() => neverSettledPromise);
+    const result = stale.manager.request(name, callback).catch((err) => err);
+    const { pending } = await stale.manager.query();
+    expect(pending).toHaveLength(1);
     const replace = defer();
     const replacement = jest.fn(() => replace.promise);
-    const callback = jest.fn(() => neverSettledPromise);
-    const remoteLock: LockInfo = {
-      name,
-      mode: "exclusive",
-      clientId: "remote-client",
-      uuid: generateRandomId(),
-    };
-    const otherHeld = (await active.query()).held;
-    writeRemoteHeldLocks([...otherHeld, remoteLock]);
-    const result = stale.request(name, callback).catch((error) => error);
     const next = active.request(name, replacement);
-    const { pending } = await active.query();
-    const grant = pending.find((lock) => lock.name === name)!;
-    const queueKey = "$navigator.locks-requestQueueMap";
-    const queues = JSON.parse(localStorage.getItem(queueKey)!);
-    queues[name] = queues[name].slice(1);
-    localStorage.setItem(queueKey, JSON.stringify(queues));
-    const notification = writeRemoteHeldLocks([...otherHeld, grant]);
 
+    release.resolve();
+    await blocker;
+    expect((await active.query()).held).toEqual(pending);
     try {
-      await jest.advanceTimersByTimeAsync(2001);
+      await jest.advanceTimersByTimeAsync(4000);
+      await active.query();
       expect(replacement).toHaveBeenCalledTimes(1);
-      window.dispatchEvent(notification);
-      await jest.advanceTimersByTimeAsync(0);
+      stale.replay();
 
       expect(await result).toHaveProperty("name", "AbortError");
       expect(callback).not.toHaveBeenCalled();
@@ -112,30 +88,39 @@ describe("Web Locks API: steal notification races", () => {
   test.each(["fulfills", "rejects"])(
     "A stolen request rejects with AbortError when its callback %s before notification",
     async (outcome) => {
-      const webLocks = createWebLocksInstance();
+      const active = createWebLocksInstance();
+      const delayed = createDelayedClient();
       const name = generateRandomId();
+      const started = defer();
       const release = defer();
-      const request = webLocks.request(name, () =>
-        release.promise.then(() => {
-          if (outcome === "rejects") throw new Error("callback failed");
-          return "ok";
-        })
-      );
+      // 等另一客户端抢占后再结束回调，验证释放事务能识别锁已被抢占。
+      const request = delayed.manager.request(name, async () => {
+        started.resolve();
+        await release.promise;
+        if (outcome === "rejects") throw new Error("callback failed");
+        return "ok";
+      });
       const result = request.catch((error) => error);
-      await jest.advanceTimersByTimeAsync(0);
-      const held = (await webLocks.query()).held;
-      const original = held.find((lock) => lock.name === name)!;
-      const notification = writeRemoteHeldLocks([
-        ...held.filter((lock) => lock.uuid !== original.uuid),
-        { ...original, clientId: "remote-client", uuid: generateRandomId() },
-      ]);
+      await started.promise;
+      const replace = defer();
+      const thief = active.request(
+        name,
+        { steal: true },
+        () => replace.promise
+      );
+      const stolen = await active.query();
 
-      release.resolve();
-      await jest.advanceTimersByTimeAsync(0);
-
-      expect(await result).toBeInstanceOf(DOMException);
-      expect(await result).toHaveProperty("name", "AbortError");
-      window.dispatchEvent(notification);
+      try {
+        release.resolve();
+        expect(await result).toBeInstanceOf(DOMException);
+        expect(await result).toHaveProperty("name", "AbortError");
+        delayed.replay();
+        expect(stolen.held).toHaveLength(1);
+        expect(await active.query()).toEqual(stolen);
+      } finally {
+        replace.resolve();
+        await thief;
+      }
     }
   );
 
@@ -144,20 +129,20 @@ describe("Web Locks API: steal notification races", () => {
     const name = generateRandomId();
     const release = defer();
     const blocker = webLocks.request(name, () => release.promise);
-    await jest.advanceTimersByTimeAsync(0);
-    const callback = jest.fn(() => "ok");
+    const ran = defer();
+    const callback = jest.fn(() => {
+      ran.resolve();
+      return "ok";
+    });
     const request = webLocks.request(name, { mode: "shared" }, callback);
-    const result = request.catch((error) => error);
-    jest.spyOn(Math, "random").mockReturnValue(0.8);
+    expect((await webLocks.query()).pending).toHaveLength(1);
 
     release.resolve();
-    await jest.advanceTimersByTimeAsync(0);
-    expect(callback).toHaveBeenCalledTimes(1);
-    await jest.advanceTimersByTimeAsync(20);
-
+    await ran.promise;
+    // 等回调完成，但不等 request() 兑现，确保下一任务中的抢占不会覆盖结果。
+    await sleep(0);
     const thief = webLocks.request(name, { steal: true }, () => {});
-    await jest.advanceTimersByTimeAsync(1000);
-    await Promise.all([blocker, thief]);
-    expect(await result).toBe("ok");
+    await Promise.all([blocker, thief, expect(request).resolves.toBe("ok")]);
+    expect(callback).toHaveBeenCalledTimes(1);
   });
 });

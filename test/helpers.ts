@@ -3,7 +3,6 @@ export * from "../src/sleep";
 export * from "../src/polyfill";
 
 export function createWebLocksInstance() {
-  localStorage.clear();
   return new LockManager();
 }
 
