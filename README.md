@@ -9,13 +9,11 @@
 
 </h3>
 
-a [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) polyfill, work when the browser does not support web lock API: `navigator.lock`, resolve the browser compatibility issue.
+This [Web Locks API](https://www.w3.org/TR/web-locks/) polyfill installs `navigator.locks` only in browser windows where `isSecureContext` is true and native Web Locks is absent. It supports same-partition windows and frames. Workers and named storage buckets are outside its scope.
 
-- implement features according to [Web Locks API Specification](https://wicg.github.io/web-locks/)
+Callbacks receive a `Lock` with read-only `name` and `mode` attributes. Public `query()` records contain `name`, `mode` and `clientId`. The polyfill generates its own client IDs, which do not match Service Worker client IDs. The internal `uuid` is no longer exposed.
 
-- implement the unit test according to [web-platform-test](https://github.com/web-platform-tests/wpt/tree/master/web-locks)
-
-- implement all the features of [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API)
+The localStorage implementation can lose simultaneous updates across tabs. It can also mistake a stalled page for a closed page when heartbeats stop.
 
 ## Installation
 
