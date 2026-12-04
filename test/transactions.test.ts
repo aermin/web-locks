@@ -1,7 +1,56 @@
 import * as storage from "../src/localStorageSubscribe";
+import { HeartBeat } from "../src/heartBeat";
 import { createWebLocksInstance, defer } from "./helpers";
 
 describe("Web Locks API: concurrent transactions from distinct clients", () => {
+  test("An unresponsive live holder keeps its exclusive lock and can release it while the probe is blocked", async () => {
+    jest.useFakeTimers();
+    jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
+    jest.spyOn(HeartBeat.prototype, "detect").mockImplementationOnce(() => {});
+    const holder = createWebLocksInstance();
+    const release = defer();
+    const first = holder.request("x", () => release.promise);
+    const { held } = await holder.query();
+    expect(held).toHaveLength(1);
+    await jest.advanceTimersByTimeAsync(4000);
+
+    const observer = createWebLocksInstance();
+    const blocked = defer();
+    const remove = indexedDB.deleteDatabase.bind(indexedDB);
+    // 等到真实的 blocked 事件，确保后面的申请和释放发生在存活探测尚未结束时。
+    const probe = jest
+      .spyOn(indexedDB, "deleteDatabase")
+      .mockImplementation((name) => {
+        const request = remove(name);
+        request.addEventListener("blocked", blocked.resolve);
+        return request;
+      });
+    try {
+      expect((await observer.query()).held).toEqual(held);
+      expect(probe).toHaveBeenCalledWith(held[0].clientId);
+      await blocked.promise;
+      const attempt = await observer.request(
+        "x",
+        { ifAvailable: true },
+        (lock) => lock
+      );
+      expect(attempt).toBeNull();
+
+      const callback = jest.fn();
+      const next = observer.request("x", callback);
+      const snapshot = await observer.query();
+      expect(snapshot.held).toEqual(held);
+      expect(snapshot.pending).toHaveLength(1);
+      expect(callback).not.toHaveBeenCalled();
+      release.resolve();
+      await Promise.all([first, next]);
+      expect(callback).toHaveBeenCalledTimes(1);
+    } finally {
+      release.resolve();
+      await first;
+    }
+  });
+
   test("Simultaneous exclusive requests have one holder and one waiter", async () => {
     const a = createWebLocksInstance();
     const b = createWebLocksInstance();

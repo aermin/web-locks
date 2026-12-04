@@ -6,6 +6,7 @@ import {
   generateRandomId,
   neverSettledPromise,
   sleep,
+  trackClientConnections,
 } from "./helpers";
 
 // 暂存该客户端收到的通知并停用轮询，模拟其他页面已提交事务但本页尚未处理事件。
@@ -50,8 +51,9 @@ describe("Web Locks API: steal notification races", () => {
     expect(callback).toHaveBeenCalledTimes(1);
   });
 
-  test("A delayed grant cannot start a callback after heartbeat cleanup", async () => {
+  test("A delayed grant cannot start a callback after crash recovery", async () => {
     jest.useFakeTimers();
+    const disconnect = trackClientConnections();
     const active = createWebLocksInstance();
     jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
     const stale = createDelayedClient();
@@ -65,15 +67,21 @@ describe("Web Locks API: steal notification races", () => {
     const { pending } = await stale.manager.query();
     expect(pending).toHaveLength(1);
     const replace = defer();
-    const replacement = jest.fn(() => replace.promise);
+    const granted = defer();
+    // 后继回调启动说明回收已提交，此时才向旧持有者投递积压的通知。
+    const replacement = jest.fn(() => {
+      granted.resolve();
+      return replace.promise;
+    });
     const next = active.request(name, replacement);
 
     release.resolve();
     await blocker;
     expect((await active.query()).held).toEqual(pending);
     try {
+      disconnect(pending[0].clientId);
       await jest.advanceTimersByTimeAsync(4000);
-      await active.query();
+      await granted.promise;
       expect(replacement).toHaveBeenCalledTimes(1);
       stale.replay();
 

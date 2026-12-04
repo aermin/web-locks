@@ -83,13 +83,15 @@ export class LockManager {
       steal: false,
     };
     this._clientId = `${LIB_PREFIX}-clientId-${generateRandomId()}`;
-    this._init();
+    this.leave = this._init();
   }
 
   private store = new LockStore();
   private active = new Map<string, Request>();
   private failedReleases = new Set<string>();
   private closed = false;
+  private leave: () => void;
+  private probes = new Set<string>();
 
   // storage 事件只唤醒等待者。心跳也检查数据库，覆盖提交后页面退出、没能发出通知的情况。
   private _init() {
@@ -101,16 +103,23 @@ export class LockManager {
     heartBeat.detect(() => {
       if (this.active.size || this.failedReleases.size) void this.refresh(true);
     });
-    window.addEventListener("pagehide", (event) => {
-      if (event.persisted) return;
+    // 页面退出和连接被强制关闭都终止该客户端，停止心跳以免阻止其他页面回收。
+    const leave = () => {
+      if (this.closed) return;
       this.closed = true;
       unsubscribe();
+      heartBeat.destroy();
       this.expireRequests();
+      this.store.leave();
       if (getStorageItem(this._clientId)) {
         removeStorageItem(this._clientId);
-        void this.refresh(true);
+        void this.refresh(true, this._clientId);
       }
+    };
+    window.addEventListener("pagehide", (event) => {
+      if (!event.persisted) leave();
     });
+    return leave;
   }
 
   // 旧版只读 localStorage。检测到旧版客户端或遗留锁时拒绝加入，避免并行授予两把独占锁。
@@ -167,15 +176,15 @@ export class LockManager {
   private async enqueue(request: Request, options: LockOptions) {
     const { info, signal } = request;
     let unavailable = false;
-    let registered = false;
+    if (this.closed) throw this.expiredError();
+    this.store.join(this._clientId, this.leave);
     let cleaned = false;
     const state = await this.store.transact((s) => {
       if (this.closed) throw this.expiredError();
       this.checkLegacyLocks();
       if (signal?.aborted) throw this._getAbortError(signal);
       cleaned = this.cleanup(s);
-      registered = s.clients.includes(this._clientId);
-      if (!registered) {
+      if (!s.clients.includes(this._clientId)) {
         window.localStorage.setItem(this._clientId, String(Date.now()));
         s.clients.push(this._clientId);
       }
@@ -193,9 +202,8 @@ export class LockManager {
       return true;
     });
 
-    // 心跳回收后恢复的页面可以重新请求，但先前的等待者不能再凭旧授予启动。
     if (this.closed) throw this.expiredError();
-    if (!registered) this.expireRequests();
+    this.probeClients(state);
     // 普通入队不会改变其他窗口的持有者，只有回收或抢占需要唤醒它们。
     if (cleaned || options.steal) this.notify();
     if (unavailable) {
@@ -217,8 +225,9 @@ export class LockManager {
   // 从同一个事务读取持有者和等待者，避免 query 看见授予前后的混合状态。
   public async query(): Promise<LockManagerSnapshot> {
     this.checkLegacyLocks();
-    const { held, pending } = await this.store.transact();
-    return { held, pending };
+    const state = await this.store.transact();
+    this.probeClients(state);
+    return { held: state.held, pending: state.pending };
   }
 
   // 同名请求按顺序处理。首个不兼容的请求会挡住后续请求。
@@ -340,44 +349,65 @@ export class LockManager {
     this.active.clear();
   }
 
-  // 先移除全部失活客户端，再处理受影响的队列，避免把锁授予另一个失活客户端。
-  private cleanup(state: LockState) {
-    const stale = new Set(
-      state.clients.filter((id) => {
+  // 心跳超时只触发检查。删除空数据库成功，才说明该页面不再持有连接。
+  // 页面忙时删除会等到连接关闭，不能让它阻塞锁状态的事务。
+  private probeClients(state: LockState) {
+    if (this.closed) return;
+    state.clients.forEach((id) => {
+      if (
+        id === this._clientId ||
+        this.probes.has(id) ||
+        !id.startsWith(LIB_PREFIX + "-clientId-")
+      )
+        return;
+      try {
         const stamp = getStorageItem(id);
-        return !stamp || Date.now() - Number(stamp) > 3100;
-      })
-    );
-    if (!stale.size && !this.failedReleases.size) return false;
+        if (stamp && Date.now() - Number(stamp) <= 3100) return;
+        const probe = window.indexedDB.deleteDatabase(id);
+        this.probes.add(id);
+        probe.onerror = () => this.probes.delete(id);
+        probe.onsuccess = () => {
+          this.refresh(true, id).then(() => this.probes.delete(id));
+        };
+      } catch {
+        // 无法核实连接是否关闭时保留锁，下一次心跳可重新检查。
+      }
+    });
+  }
+
+  // 只清理确认退出的客户端和写入失败的释放操作，并重新检查受影响的队列。
+  private cleanup(state: LockState, departed?: string) {
+    if (!departed && !this.failedReleases.size) return false;
     const names = new Set<string>();
     const keep = (lock: LockInfo) => {
-      if (!stale.has(lock.clientId) && !this.failedReleases.has(lock.uuid))
+      if (lock.clientId !== departed && !this.failedReleases.has(lock.uuid))
         return true;
       names.add(lock.name);
       return false;
     };
-    state.clients = state.clients.filter((id) => !stale.has(id));
+    state.clients = state.clients.filter((id) => id !== departed);
     state.held = state.held.filter(keep);
     state.pending = state.pending.filter(keep);
     names.forEach((name) => this.grant(name, state));
-    stale.forEach(removeStorageItem);
+    if (departed) removeStorageItem(departed);
     return true;
   }
 
   // 延迟或乱序的事件不能直接触发回调。读取失败时保留请求，由下次心跳重试。
-  private async refresh(cleanup = false) {
+  private async refresh(cleanup = false, departed?: string) {
     let changed = false;
     const state = await this.store
       .transact(
         cleanup
           ? (s) => {
-              changed = this.cleanup(s);
+              changed = this.cleanup(s, departed);
               return changed;
             }
           : undefined
       )
       .catch(() => undefined);
     if (!state) return;
+    if (cleanup) this.probeClients(state);
     this.apply(state);
     if (changed) this.notify();
   }

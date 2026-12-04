@@ -1,10 +1,15 @@
 import { HeartBeat } from "../src/heartBeat";
-import { createWebLocksInstance, defer, generateRandomId } from "./helpers";
+import {
+  createWebLocksInstance,
+  defer,
+  generateRandomId,
+  trackClientConnections,
+} from "./helpers";
 
 describe("Web Locks API: ifAvailable option", () => {
-  test("ifAvailable can acquire a stale client's lock before the next heartbeat", async () => {
+  test("Retrying ifAvailable after crash recovery acquires the lock before the next heartbeat", async () => {
     jest.useFakeTimers();
-    // 模拟持有者退出但没触发 pagehide，在新页面启动前不会有客户端回收锁。
+    const disconnect = trackClientConnections();
     jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
     jest.spyOn(HeartBeat.prototype, "detect").mockImplementationOnce(() => {});
     const stale = createWebLocksInstance();
@@ -12,18 +17,19 @@ describe("Web Locks API: ifAvailable option", () => {
     const result = stale
       .request("x", () => release.promise)
       .catch((error) => error);
-    expect((await stale.query()).held).toHaveLength(1);
+    const { held } = await stale.query();
+    expect(held).toHaveLength(1);
+    disconnect(held[0].clientId);
     await jest.advanceTimersByTimeAsync(4000);
 
     const active = createWebLocksInstance();
     try {
-      const next = await active.request(
-        "x",
-        { ifAvailable: true },
-        (lock) => lock
-      );
-      expect(next).toEqual({ name: "x", mode: "exclusive" });
+      const attempt = () =>
+        active.request("x", { ifAvailable: true }, (lock) => lock);
+      expect(await attempt()).toBeNull();
+      // 原请求收到回收通知时，删除持有记录的事务已经提交。
       expect(await result).toMatchObject({ name: "AbortError" });
+      expect(await attempt()).toEqual({ name: "x", mode: "exclusive" });
     } finally {
       release.resolve();
       await result;
