@@ -59,12 +59,29 @@ function install() {
       return attributes.get(this)!.mode;
     },
   });
-  const scheduler = new Scheduler();
+  const owner = document;
+  const nav = window.navigator;
+  let scheduler: Scheduler | undefined;
+  // iframe 移除后仍可保留 manager 的引用。先检查原文档，再初始化可能被沙箱拒绝的存储。
+  function getScheduler(receiver: unknown) {
+    if (receiver !== manager) throw new TypeError("Illegal invocation");
+    if (!owner.defaultView || owner.defaultView.closed) {
+      throw new DOMException(
+        "The document is no longer active.",
+        "InvalidStateError"
+      );
+    }
+    return scheduler ?? (scheduler = new Scheduler());
+  }
   const operations = {
     // 两种重载都保留原始参数个数，由调度器校验。ifAvailable 未命中时原样传递 null。
     request(this: unknown, _name: string, _optionsOrCallback: unknown) {
-      if (this !== manager)
-        return Promise.reject(new TypeError("Illegal invocation"));
+      let target: Scheduler;
+      try {
+        target = getScheduler(this);
+      } catch (error) {
+        return Promise.reject(error);
+      }
       const args = Array.prototype.slice.call(arguments);
       const index = args.length >= 3 ? 2 : 1;
       const callback = args[index];
@@ -77,15 +94,14 @@ function install() {
           return callback(lock);
         };
       }
-      return scheduler.request.apply(
-        scheduler,
+      return target.request.apply(
+        target,
         args as Parameters<Scheduler["request"]>
       );
     },
     // 非法接收者也必须得到被拒绝的 Promise。
     async query(this: unknown) {
-      if (this !== manager) throw new TypeError("Illegal invocation");
-      const { held, pending } = await scheduler.query();
+      const { held, pending } = await getScheduler(this).query();
       return { held: held.map(toInfo), pending: pending.map(toInfo) };
     },
   };
@@ -93,8 +109,7 @@ function install() {
   const navigatorProperties = {
     // Navigator 的接口属性只能通过对应的实例访问。
     get locks() {
-      if ((this as object) !== window.navigator)
-        throw new TypeError("Illegal invocation");
+      if ((this as object) !== nav) throw new TypeError("Illegal invocation");
       return manager;
     },
   };

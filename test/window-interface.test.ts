@@ -35,6 +35,23 @@ describe("Window Web Locks interface", () => {
     expect(load(true)).toBe(native);
   });
 
+  test("Detached documents reject before reserved-name validation", async () => {
+    const manager = load(true);
+    const view = jest
+      .spyOn(document, "defaultView", "get")
+      .mockReturnValue(null);
+    try {
+      await expect(manager.request("-", jest.fn())).rejects.toMatchObject({
+        name: "InvalidStateError",
+      });
+      await expect(manager.query()).rejects.toMatchObject({
+        name: "InvalidStateError",
+      });
+    } finally {
+      view.mockRestore();
+    }
+  });
+
   test("Interfaces reject construction and unbranded receivers", async () => {
     const manager = load(true);
     expect(() => new window.LockManager()).toThrow(TypeError);
