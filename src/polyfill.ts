@@ -5,13 +5,17 @@ import {
   setStorageItem,
   removeStorageItem,
 } from "./localStorageSubscribe";
+import {
+  LOCK_MODE,
+  Lock,
+  LockGrantedCallback,
+  RequestArgsCase1,
+  RequestArgsCase2,
+  abortReason,
+  parseRequest,
+} from "./request";
 
-const LOCK_MODE = {
-  EXCLUSIVE: "exclusive",
-  SHARED: "shared",
-} as const;
-
-type LockMode = (typeof LOCK_MODE)[keyof typeof LOCK_MODE];
+export type { Lock };
 
 const LIB_PREFIX = "$navigator.locks";
 
@@ -20,19 +24,6 @@ enum STORAGE_KEYS {
   HELD_LOCK_SET = "$navigator.locks-heldLockSet",
   CLIENT_IDS = "$navigator.locks-clientIds",
 }
-interface LockOptions {
-  mode: LockMode;
-  ifAvailable: boolean;
-  steal: boolean;
-  signal?: AbortSignal;
-}
-
-export type Lock = {
-  mode: LockMode;
-  name: string;
-};
-
-type LockGrantedCallback = (lock?: Lock | null) => Promise<any> | any;
 
 type ResolveWithCallback = (
   lock: Lock | null,
@@ -48,23 +39,8 @@ export type LockInfo = Lock & {
 type Request = LockInfo & {
   resolve: (value?: unknown) => void;
   reject: (reason?: any) => void;
-  closeSignal?: () => void;
   signal?: AbortSignal;
 };
-
-type RequestArgsCase1 = [name: string, callback: LockGrantedCallback];
-
-type RequestArgsCase2 = [
-  name: string,
-  options: Partial<LockOptions>,
-  callback: LockGrantedCallback,
-];
-
-type RequestArgsCase3 = [
-  name: string,
-  optionsOrCallback: Partial<LockOptions> | LockGrantedCallback,
-  callback?: LockGrantedCallback,
-];
 
 export type LocksInfo = LockInfo[];
 
@@ -82,15 +58,9 @@ export function generateRandomId() {
 }
 
 export class LockManager {
-  private _defaultOptions: LockOptions;
   private _clientId: string;
 
   constructor() {
-    this._defaultOptions = {
-      mode: LOCK_MODE.EXCLUSIVE,
-      ifAvailable: false,
-      steal: false,
-    };
     this._clientId = `${LIB_PREFIX}-clientId-${generateRandomId()}`;
     this._init();
   }
@@ -119,24 +89,21 @@ export class LockManager {
     this._storeClientIds(curClientIds);
   }
 
+  // 在 Promise 内完成参数转换，确保非法调用和 getter 抛出的异常都通过拒绝返回。
   public async request(...args: RequestArgsCase1): Promise<any>;
   public async request(...args: RequestArgsCase2): Promise<any>;
-  public async request(...args: RequestArgsCase3) {
+  public async request(...args: RequestArgsCase1 | RequestArgsCase2) {
     const self = this;
     return new Promise(function (resolve, reject) {
-      const res = self._handleRequestArgs(args, reject);
-      if (!res) return;
-      const { cb, _options } = res;
-
-      const name = args[0];
+      const { name, cb, options } = parseRequest(args);
       const request: Request = {
         name,
-        mode: _options.mode,
+        mode: options.mode,
         clientId: self._clientId,
         uuid: `${name}-${generateRandomId()}`,
         resolve,
         reject,
-        signal: _options.signal,
+        signal: options.signal,
       };
 
       const resolveWithCB = self._resolveWithCB(cb, resolve, reject);
@@ -148,13 +115,13 @@ export class LockManager {
       const requestLockQueue = self._requestLockQueueMap()[request.name] || [];
 
       // handle request options
-      if (_options.steal === true) {
+      if (options.steal === true) {
         // one held lock or multiple shared locks of this source should be remove
         heldLockSet = heldLockSet.filter((e) => e.name !== request.name);
         heldLock = heldLockSet.find((e) => {
           return e.name === request.name;
         });
-      } else if (_options.ifAvailable === true) {
+      } else if (options.ifAvailable === true) {
         if (
           (heldLock &&
             !(
@@ -167,8 +134,6 @@ export class LockManager {
         } else {
           return self._handleNewHeldLock(request, resolveWithCB);
         }
-      } else if (_options.signal !== undefined) {
-        if (!self._handleSignalExisted(_options, reject, request)) return;
       }
 
       self._handleHeldLockAndRequest(
@@ -204,9 +169,13 @@ export class LockManager {
     return request;
   }
 
+  // 任意 DOMString 都可以作为队列键，包括 __proto__ 和 constructor。
   private _requestLockQueueMap(): RequestQueueMap {
     const requestQueueMap = getStorageItem(STORAGE_KEYS.REQUEST_QUEUE_MAP);
-    return (requestQueueMap && JSON.parse(requestQueueMap)) || {};
+    return Object.assign(
+      Object.create(null),
+      JSON.parse(requestQueueMap || "{}")
+    );
   }
 
   private _heldLockSet(): LocksInfo {
@@ -271,139 +240,6 @@ export class LockManager {
     return true;
   }
 
-  private _getAbortError(signal: AbortSignal) {
-    return (
-      signal.reason ||
-      new DOMException("The request was aborted.", "AbortError")
-    );
-  }
-
-  private _handleSignalExisted(
-    { signal }: LockOptions,
-    reject: (reason?: any) => void,
-    request: Request
-  ) {
-    if (!(signal instanceof AbortSignal)) {
-      reject(
-        new TypeError(
-          "Failed to execute 'request' on 'LockManager': member signal is not of type AbortSignal."
-        )
-      );
-      return false;
-    } else if (signal.aborted) {
-      reject(this._getAbortError(signal));
-      return false;
-    } else {
-      const listener = this._signalOnabort(signal, request);
-      signal.addEventListener("abort", listener);
-      request.closeSignal = () => signal.removeEventListener("abort", listener);
-    }
-    return true;
-  }
-
-  private _handleRequestArgs(
-    args: RequestArgsCase1 | RequestArgsCase2 | RequestArgsCase3,
-    reject: (reason?: any) => void
-  ) {
-    const argsLength = args.length;
-    let cb: LockGrantedCallback;
-    let _options: LockOptions;
-    // handle args in different case
-    if (argsLength < 2) {
-      reject(
-        new TypeError(
-          `Failed to execute 'request' on 'LockManager': 2 arguments required, but only ${args.length} present.`
-        )
-      );
-      return null;
-    } else if (argsLength === 2) {
-      if (typeof args[1] !== "function") {
-        reject(
-          new TypeError(
-            "Failed to execute 'request' on 'LockManager': parameter 2 is not of type 'Function'."
-          )
-        );
-        return null;
-      } else {
-        cb = args[1];
-        _options = this._defaultOptions;
-      }
-    } else {
-      if (typeof args[2] !== "function") {
-        reject(
-          new TypeError(
-            "Failed to execute 'request' on 'LockManager': parameter 3 is not of type 'Function'."
-          )
-        );
-        return null;
-      } else {
-        cb = args[2];
-        _options = { ...this._defaultOptions, ...args[1] };
-      }
-    }
-    if (Object.values(LOCK_MODE).indexOf(_options.mode) < 0) {
-      reject(
-        new TypeError(
-          `Failed to execute 'request' on 'LockManager': The provided value '${_options.mode}' is not a valid enum value of type LockMode.`
-        )
-      );
-      return null;
-    }
-
-    // handle source name
-    if (args[0][0] === "-") {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': Names cannot start with '-'.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    if (_options.signal && _options.steal) {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': The 'signal' and 'steal' options cannot be used together.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    if (_options.signal && _options.ifAvailable) {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': The 'signal' and 'ifAvailable' options cannot be used together.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    if (_options.steal && _options.ifAvailable) {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': The 'steal' and 'ifAvailable' options cannot be used together.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    if (_options.steal && _options.mode !== LOCK_MODE.EXCLUSIVE) {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': The 'steal' option may only be used with 'exclusive' locks.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    return { cb, _options };
-  }
-
   private _handleHeldLockAndRequest(
     heldLock: LockInfo | undefined,
     request: Request,
@@ -430,24 +266,22 @@ export class LockManager {
     }
   }
 
-  private _signalOnabort(signal: AbortSignal, { name, uuid, reject }: Request) {
-    return () => {
-      // clean the lock request when it is aborted
-      const _requestLockQueueMap = this._requestLockQueueMap();
-      const requestLockQueue = _requestLockQueueMap[name];
-
-      if (requestLockQueue) {
-        const requestLockIndex = requestLockQueue.findIndex(
-          (lock) => lock.uuid === uuid
-        );
-        if (requestLockIndex !== -1) {
-          requestLockQueue.splice(requestLockIndex, 1);
-          this._storeRequestLockQueueMap(_requestLockQueueMap);
-        }
-      }
-
-      reject(this._getAbortError(signal));
-    };
+  // 移除排队请求后重新检查队首。独占请求取消后，共享请求可以与当前持有者并行。
+  private _abortPending(request: Request, unsubscribe: () => void) {
+    request.reject(abortReason(request.signal!));
+    const queues = this._requestLockQueueMap();
+    const queue = queues[request.name] || [];
+    const index = queue.findIndex((lock) => lock.uuid === request.uuid);
+    // 如果另一页面已授予锁，保留通知监听，由 _runHeldLockCallback 释放持有记录。
+    if (index === -1) return;
+    unsubscribe();
+    queue.splice(index, 1);
+    const held = this._heldLockSet();
+    if (this._grantPendingLocks(request.name, held, queues)) {
+      this._storeHeldLockSetAndRequestLockQueueMap(held, queues);
+    } else {
+      this._storeRequestLockQueueMap(queues);
+    }
   }
 
   // 在微任务中运行回调，等持有记录移除后再兑现 request() 返回的 Promise。
@@ -487,12 +321,10 @@ export class LockManager {
     // 两种授予路径都按任务顺序调用回调，避免排队的请求抢在已授予的异名锁之前。
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    // ignore any further attempts to abort the request
-    request.closeSignal?.();
-
     if (request.signal?.aborted) {
+      request.reject(abortReason(request.signal));
       this._updateHeldAndRequestLocks(request);
-      return request.reject(this._getAbortError(request.signal));
+      return;
     }
 
     // 抢占后的回调仍可执行。心跳回收的客户端不能凭旧授予通知开始操作资源。
@@ -554,14 +386,17 @@ export class LockManager {
     resolveWithCB: ResolveWithCallback
   ) {
     this._pushToLockRequestQueueMap(request);
+    const abort = () => this._abortPending(request, unsubscribe);
+    // 按通知中的快照识别授予，避免后续抢占已覆盖 localStorage 时漏掉该请求。
     const unsubscribe = onStorageChange(STORAGE_KEYS.HELD_LOCK_SET, (value) => {
-      // 按通知中的快照识别授予，避免后续抢占已覆盖 localStorage 时漏掉该请求。
       const heldLockSet: LocksInfo = (value && JSON.parse(value)) || [];
       if (heldLockSet.some((lock) => lock.uuid === request.uuid)) {
         unsubscribe();
+        request.signal?.removeEventListener("abort", abort);
         void this._runHeldLockCallback(request, resolveWithCB);
       }
     });
+    request.signal?.addEventListener("abort", abort, { once: true });
   }
 
   private _storeHeldLockSetAndRequestLockQueueMap(
