@@ -6,31 +6,22 @@ import {
   setStorageItem,
   removeStorageItem,
 } from "./localStorageSubscribe";
+import {
+  LOCK_MODE,
+  Lock,
+  LockGrantedCallback,
+  LockOptions,
+  RequestArgsCase1,
+  RequestArgsCase2,
+  abortReason,
+  parseRequest,
+} from "./request";
 
-const LOCK_MODE = {
-  EXCLUSIVE: "exclusive",
-  SHARED: "shared",
-} as const;
-
-type LockMode = (typeof LOCK_MODE)[keyof typeof LOCK_MODE];
+export type { Lock };
 
 const LIB_PREFIX = "$navigator.locks";
 
 const CHANGE_KEY = "$navigator.locks-change";
-
-interface LockOptions {
-  mode: LockMode;
-  ifAvailable: boolean;
-  steal: boolean;
-  signal?: AbortSignal;
-}
-
-export type Lock = {
-  mode: LockMode;
-  name: string;
-};
-
-type LockGrantedCallback = (lock?: Lock | null) => Promise<any> | any;
 
 export type LockInfo = Lock & {
   clientId: string;
@@ -47,20 +38,6 @@ type Request = {
   signal?: AbortSignal;
 };
 
-type RequestArgsCase1 = [name: string, callback: LockGrantedCallback];
-
-type RequestArgsCase2 = [
-  name: string,
-  options: Partial<LockOptions>,
-  callback: LockGrantedCallback,
-];
-
-type RequestArgsCase3 = [
-  name: string,
-  optionsOrCallback: Partial<LockOptions> | LockGrantedCallback,
-  callback?: LockGrantedCallback,
-];
-
 export type LocksInfo = LockInfo[];
 
 export interface LockManagerSnapshot {
@@ -73,15 +50,9 @@ export function generateRandomId() {
 }
 
 export class LockManager {
-  private _defaultOptions: LockOptions;
   private _clientId: string;
 
   constructor() {
-    this._defaultOptions = {
-      mode: LOCK_MODE.EXCLUSIVE,
-      ifAvailable: false,
-      steal: false,
-    };
     this._clientId = `${LIB_PREFIX}-clientId-${generateRandomId()}`;
     this.leave = this._init();
   }
@@ -148,19 +119,10 @@ export class LockManager {
   // 将可克隆的锁信息写入事务，回调和 AbortSignal 始终留在发起请求的页面。
   public async request(...args: RequestArgsCase1): Promise<any>;
   public async request(...args: RequestArgsCase2): Promise<any>;
-  public async request(...args: RequestArgsCase3) {
+  public async request(...args: RequestArgsCase1 | RequestArgsCase2) {
     return new Promise((resolve, reject) => {
-      const parsed = this._handleRequestArgs(args, reject);
-      if (!parsed) return;
-      const { cb, _options } = parsed;
-      const { mode, signal } = _options;
-      if (signal !== undefined && !(signal instanceof AbortSignal)) {
-        throw new TypeError(
-          "Failed to execute 'request' on 'LockManager': member signal is not of type AbortSignal."
-        );
-      }
-      if (signal?.aborted) throw this._getAbortError(signal);
-      const name = args[0];
+      const { name, cb, options } = parseRequest(args);
+      const { mode, signal } = options;
       const info = {
         name,
         mode,
@@ -168,7 +130,7 @@ export class LockManager {
         clientId: this._clientId,
       };
       const request: Request = { info, cb, resolve, reject, signal };
-      this.enqueue(request, _options).catch(reject);
+      this.enqueue(request, options).catch(reject);
     });
   }
 
@@ -182,7 +144,7 @@ export class LockManager {
     const state = await this.store.transact((s) => {
       if (this.closed) throw this.expiredError();
       this.checkLegacyLocks();
-      if (signal?.aborted) throw this._getAbortError(signal);
+      if (signal?.aborted) throw abortReason(signal);
       cleaned = this.cleanup(s);
       if (!s.clients.includes(this._clientId)) {
         window.localStorage.setItem(this._clientId, String(Date.now()));
@@ -331,7 +293,7 @@ export class LockManager {
     request.closeSignal?.();
     this.active.delete(request.info.uuid);
     this.remove(request.info).then(
-      () => request.reject(this._getAbortError(signal)),
+      () => request.reject(abortReason(signal)),
       request.reject
     );
   }
@@ -410,115 +372,5 @@ export class LockManager {
     if (cleanup) this.probeClients(state);
     this.apply(state);
     if (changed) this.notify();
-  }
-
-  private _getAbortError(signal: AbortSignal) {
-    return (
-      signal.reason ||
-      new DOMException("The request was aborted.", "AbortError")
-    );
-  }
-
-  private _handleRequestArgs(
-    args: RequestArgsCase1 | RequestArgsCase2 | RequestArgsCase3,
-    reject: (reason?: any) => void
-  ) {
-    const argsLength = args.length;
-    let cb: LockGrantedCallback;
-    let _options: LockOptions;
-    // handle args in different case
-    if (argsLength < 2) {
-      reject(
-        new TypeError(
-          `Failed to execute 'request' on 'LockManager': 2 arguments required, but only ${args.length} present.`
-        )
-      );
-      return null;
-    } else if (argsLength === 2) {
-      if (typeof args[1] !== "function") {
-        reject(
-          new TypeError(
-            "Failed to execute 'request' on 'LockManager': parameter 2 is not of type 'Function'."
-          )
-        );
-        return null;
-      } else {
-        cb = args[1];
-        _options = this._defaultOptions;
-      }
-    } else {
-      if (typeof args[2] !== "function") {
-        reject(
-          new TypeError(
-            "Failed to execute 'request' on 'LockManager': parameter 3 is not of type 'Function'."
-          )
-        );
-        return null;
-      } else {
-        cb = args[2];
-        _options = { ...this._defaultOptions, ...args[1] };
-      }
-    }
-    if (Object.values(LOCK_MODE).indexOf(_options.mode) < 0) {
-      reject(
-        new TypeError(
-          `Failed to execute 'request' on 'LockManager': The provided value '${_options.mode}' is not a valid enum value of type LockMode.`
-        )
-      );
-      return null;
-    }
-
-    // handle source name
-    if (args[0][0] === "-") {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': Names cannot start with '-'.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    if (_options.signal && _options.steal) {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': The 'signal' and 'steal' options cannot be used together.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    if (_options.signal && _options.ifAvailable) {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': The 'signal' and 'ifAvailable' options cannot be used together.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    if (_options.steal && _options.ifAvailable) {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': The 'steal' and 'ifAvailable' options cannot be used together.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    if (_options.steal && _options.mode !== LOCK_MODE.EXCLUSIVE) {
-      reject(
-        new DOMException(
-          "Failed to execute 'request' on 'LockManager': The 'steal' option may only be used with 'exclusive' locks.",
-          "NotSupportedError"
-        )
-      );
-      return null;
-    }
-
-    return { cb, _options };
   }
 }

@@ -25,6 +25,23 @@ describe("Web Locks API: Resources DOMString edge cases", () => {
     });
   });
 
+  test.each(["constructor", "__proto__", "toString"])(
+    "Object property %s is a normal queue name",
+    async (name) => {
+      const webLocks = createWebLocksInstance();
+      const first = webLocks.request(name, (lock) => lock?.name);
+      const queued = webLocks.request(name, (lock) => lock?.name);
+      expect(await Promise.all([first, queued])).toEqual([name, name]);
+      expect(
+        await webLocks.request(
+          name,
+          { ifAvailable: true },
+          (lock) => lock?.name
+        )
+      ).toBe(name);
+    }
+  );
+
   test("Resource names that are not valid UTF-16 are not mangled", async () => {
     const webLocks = createWebLocksInstance();
 

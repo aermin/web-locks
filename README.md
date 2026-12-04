@@ -9,11 +9,17 @@
 
 </h3>
 
-This [Web Locks API](https://www.w3.org/TR/web-locks/) polyfill installs `navigator.locks` in a browser window only when the native API is absent. It supports `request()` and `query()` across windows that share a storage partition. Workers and storage buckets are outside its scope.
+This [Web Locks API](https://www.w3.org/TR/web-locks/) polyfill installs `navigator.locks` only in browser windows where `isSecureContext` is true and native Web Locks is absent. It supports same-partition windows and frames. Workers and named storage buckets are outside its scope.
+
+Callbacks receive a `Lock` with read-only `name` and `mode` attributes. Public `query()` records contain `name`, `mode` and `clientId`. The polyfill generates its own client IDs, which do not match Service Worker client IDs. The internal `uuid` is no longer exposed.
 
 ## Storage and upgrades
 
-The polyfill requires writable IndexedDB and localStorage. IndexedDB transactions update the held locks and request queue together. localStorage carries change notifications and client heartbeats. A suspended page that stops sending heartbeats can lose its locks.
+The polyfill requires writable IndexedDB and localStorage. IndexedDB transactions update the held locks and request queue together. localStorage carries change notifications and client heartbeats.
+
+Each participating window holds a connection to an empty IndexedDB database named after its client ID. A missed heartbeat triggers a background check. Other windows reclaim that client’s locks only after the browser [confirms the connection is gone](https://www.w3.org/TR/IndexedDB/#deleting-a-database). A stalled page with an open connection keeps its locks. After an unexpected exit, `query()` can briefly show stale locks and `ifAvailable` can return `null` until recovery finishes.
+
+If the browser forcibly closes the connection or clears site data, the client can lose its locks. As with `steal`, rejecting the request cannot stop a callback that has already started. Back-forward cache behavior depends on the browser.
 
 If IndexedDB is unavailable or fails to open, `request()` and `query()` reject. An open request that stays pending for 10 seconds rejects with `TimeoutError`. There is no localStorage-only fallback. Pages with native Web Locks do not use either store through this package.
 
