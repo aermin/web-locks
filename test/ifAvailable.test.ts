@@ -1,6 +1,41 @@
-import { createWebLocksInstance, generateRandomId, sleep } from "./helpers";
+import { HeartBeat } from "../src/heartBeat";
+import {
+  createWebLocksInstance,
+  defer,
+  generateRandomId,
+  trackClientConnections,
+} from "./helpers";
 
 describe("Web Locks API: ifAvailable option", () => {
+  test("Retrying ifAvailable after crash recovery acquires the lock before the next heartbeat", async () => {
+    jest.useFakeTimers();
+    const disconnect = trackClientConnections();
+    jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
+    jest.spyOn(HeartBeat.prototype, "detect").mockImplementationOnce(() => {});
+    const stale = createWebLocksInstance();
+    const release = defer();
+    const result = stale
+      .request("x", () => release.promise)
+      .catch((error) => error);
+    const { held } = await stale.query();
+    expect(held).toHaveLength(1);
+    disconnect(held[0].clientId);
+    await jest.advanceTimersByTimeAsync(4000);
+
+    const active = createWebLocksInstance();
+    try {
+      const attempt = () =>
+        active.request("x", { ifAvailable: true }, (lock) => lock);
+      expect(await attempt()).toBeNull();
+      // 原请求收到回收通知时，删除持有记录的事务已经提交。
+      expect(await result).toMatchObject({ name: "AbortError" });
+      expect(await attempt()).toEqual({ name: "x", mode: "exclusive" });
+    } finally {
+      release.resolve();
+      await result;
+    }
+  });
+
   test("Lock request with ifAvailable - lock available", async () => {
     const webLocks = createWebLocksInstance();
     const sourceName = generateRandomId();

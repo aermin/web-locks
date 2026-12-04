@@ -9,7 +9,6 @@ describe("Web Locks API: mode-shared", () => {
       };
     }
     const webLocks = createWebLocksInstance();
-    window.localStorage.removeItem("heldLockSet");
 
     await Promise.all([
       webLocks.request("a", { mode: "shared" }, log_grant(1)),

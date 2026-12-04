@@ -73,7 +73,6 @@ describe("Web Locks API: steal option", () => {
       } finally {
         release.resolve();
         await Promise.all([initial, result]);
-        window.dispatchEvent(new Event("pagehide"));
       }
     }
   );

@@ -31,12 +31,6 @@ async function acquireHeldLock() {
 }
 
 describe("Web Locks API: BFCache lifecycle", () => {
-  afterEach(() => {
-    dispatchPageHide(false);
-    jest.restoreAllMocks();
-    jest.useRealTimers();
-  });
-
   test("uses pagehide instead of unload for lifecycle cleanup", () => {
     const addEventListener = jest.spyOn(window, "addEventListener");
 
@@ -50,6 +44,17 @@ describe("Web Locks API: BFCache lifecycle", () => {
       "unload",
       expect.any(Function)
     );
+  });
+
+  test("pagehide before the first acquisition commits prevents a late callback", async () => {
+    const webLocks = createWebLocksInstance();
+    const callback = jest.fn();
+    const request = webLocks.request("x", callback);
+    dispatchPageHide(false);
+
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+    expect(callback).not.toHaveBeenCalled();
+    expect(await webLocks.query()).toEqual({ held: [], pending: [] });
   });
 
   test("releases this client's held locks on non-BFCache pagehide", async () => {
@@ -72,6 +77,7 @@ describe("Web Locks API: BFCache lifecycle", () => {
 
   test("does not destroy heartbeat when pagehide enters bfcache", () => {
     jest.useFakeTimers();
+    jest.spyOn(Storage.prototype, "setItem");
     const heartBeat = new HeartBeat({
       key: "$navigator.locks-test-client",
     });
@@ -90,6 +96,7 @@ describe("Web Locks API: BFCache lifecycle", () => {
 
   test("destroys heartbeat on non-BFCache pagehide", () => {
     jest.useFakeTimers();
+    jest.spyOn(Storage.prototype, "setItem");
     const heartBeat = new HeartBeat({
       key: "$navigator.locks-test-client",
     });

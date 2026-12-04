@@ -3,8 +3,22 @@ export * from "../src/sleep";
 export * from "../src/polyfill";
 
 export function createWebLocksInstance() {
-  localStorage.clear();
   return new LockManager();
+}
+
+// 模拟页面崩溃时只断开指定客户端的连接，保留未经过 pagehide 清理的锁和心跳记录。
+export function trackClientConnections() {
+  const connections = new Map<string, IDBDatabase>();
+  const open = indexedDB.open.bind(indexedDB);
+  // 监听 success，避免覆盖管理器的 onsuccess 或额外打开一个阻止删除的连接。
+  jest.spyOn(indexedDB, "open").mockImplementation((name, version) => {
+    const request = open(name, version);
+    request.addEventListener("success", () =>
+      connections.set(name, request.result)
+    );
+    return request;
+  });
+  return (clientId: string) => connections.get(clientId)!.close();
 }
 
 export function defer() {

@@ -1,3 +1,4 @@
+import { LockStore, LockState } from "./lockStore";
 import { HeartBeat } from "./heartBeat";
 import {
   onStorageChange,
@@ -9,6 +10,7 @@ import {
   LOCK_MODE,
   Lock,
   LockGrantedCallback,
+  LockOptions,
   RequestArgsCase1,
   RequestArgsCase2,
   abortReason,
@@ -19,34 +21,24 @@ export type { Lock };
 
 const LIB_PREFIX = "$navigator.locks";
 
-enum STORAGE_KEYS {
-  REQUEST_QUEUE_MAP = "$navigator.locks-requestQueueMap",
-  HELD_LOCK_SET = "$navigator.locks-heldLockSet",
-  CLIENT_IDS = "$navigator.locks-clientIds",
-}
-
-type ResolveWithCallback = (
-  lock: Lock | null,
-  release?: () => void,
-  canRunCallback?: () => boolean
-) => Promise<void>;
+const CHANGE_KEY = "$navigator.locks-change";
 
 export type LockInfo = Lock & {
   clientId: string;
   uuid: string;
 };
 
-type Request = LockInfo & {
+type Request = {
+  info: LockInfo;
+  cb: LockGrantedCallback;
+  started?: boolean;
   resolve: (value?: unknown) => void;
   reject: (reason?: any) => void;
+  closeSignal?: () => void;
   signal?: AbortSignal;
 };
 
 export type LocksInfo = LockInfo[];
-
-interface RequestQueueMap {
-  [key: string]: LocksInfo;
-}
 
 export interface LockManagerSnapshot {
   held: LocksInfo;
@@ -62,421 +54,330 @@ export class LockManager {
 
   constructor() {
     this._clientId = `${LIB_PREFIX}-clientId-${generateRandomId()}`;
-    this._init();
+    this.leave = this._init();
   }
 
+  private store = new LockStore();
+  private active = new Map<string, Request>();
+  private failedReleases = new Set<string>();
+  private closed = false;
+  private leave: () => void;
+  private heartBeat?: HeartBeat;
+  private probes = new Set<string>();
+
+  // storage 只唤醒等待者，实际的授予结果始终从已提交的事务中读取。
   private _init() {
-    this._storeThisClientId();
-    const heartBeat = new HeartBeat({ key: this._clientId });
-    heartBeat.start();
-    // Clean stale clients if pagehide does not fire or a client crashes.
-    heartBeat.detect(() => this._cleanUnliveClientLocks());
-    this._onPageHide();
+    const unsubscribe = onStorageChange(CHANGE_KEY, () => {
+      if (this.active.size) void this.refresh();
+    });
+    // 页面退出和连接被强制关闭都终止该客户端，停止心跳以免阻止其他页面回收。
+    const leave = () => {
+      if (this.closed) return;
+      this.closed = true;
+      unsubscribe();
+      this.heartBeat?.destroy();
+      this.expireRequests();
+      this.store.leave();
+      if (this.heartBeat) {
+        removeStorageItem(this._clientId);
+        void this.refresh(true, this._clientId);
+      }
+    };
+    window.addEventListener("pagehide", (event) => {
+      if (!event.persisted) leave();
+    });
+    return leave;
   }
 
-  private _getClientIds(): string[] {
-    const clientIds = getStorageItem(STORAGE_KEYS.CLIENT_IDS);
-    return (clientIds && JSON.parse(clientIds)) || [];
+  // 只在首次成功写入心跳后启动定时器，避免查询或存储受限的页面持续写入。
+  private startHeartBeat() {
+    if (this.heartBeat) return;
+    window.localStorage.setItem(this._clientId, String(Date.now()));
+    this.heartBeat = new HeartBeat({ key: this._clientId });
+    this.heartBeat.start();
+    this.heartBeat.detect(() => {
+      if (this.active.size || this.failedReleases.size) void this.refresh(true);
+    });
   }
 
-  private _storeClientIds(clientIds: string[]) {
-    setStorageItem(STORAGE_KEYS.CLIENT_IDS, JSON.stringify(clientIds));
+  // 旧版只读 localStorage。检测到旧版客户端或遗留锁时拒绝加入，避免并行授予两把独占锁。
+  private checkLegacyLocks() {
+    const held = JSON.parse(
+      getStorageItem("$navigator.locks-heldLockSet") || "[]"
+    );
+    const queues = JSON.parse(
+      getStorageItem("$navigator.locks-requestQueueMap") || "{}"
+    );
+    const ids: string[] = JSON.parse(
+      getStorageItem("$navigator.locks-clientIds") || "[]"
+    );
+    if (
+      held.length ||
+      Object.keys(queues).some((name) => queues[name].length) ||
+      ids.some((id) => Date.now() - Number(getStorageItem(id)) <= 3100)
+    ) {
+      throw new DOMException(
+        "Close pages running the old Web Locks polyfill before upgrading.",
+        "InvalidStateError"
+      );
+    }
   }
 
-  private _storeThisClientId() {
-    const prevClientIds = this._getClientIds();
-    const curClientIds = [...prevClientIds, this._clientId];
-    this._storeClientIds(curClientIds);
-  }
-
-  // 在 Promise 内完成参数转换，确保非法调用和 getter 抛出的异常都通过拒绝返回。
+  // 将可克隆的锁信息写入事务，回调和 AbortSignal 始终留在发起请求的页面。
   public async request(...args: RequestArgsCase1): Promise<any>;
   public async request(...args: RequestArgsCase2): Promise<any>;
   public async request(...args: RequestArgsCase1 | RequestArgsCase2) {
-    const self = this;
-    return new Promise(function (resolve, reject) {
+    return new Promise((resolve, reject) => {
       const { name, cb, options } = parseRequest(args);
-      const request: Request = {
+      const { mode, signal } = options;
+      const info = {
         name,
-        mode: options.mode,
-        clientId: self._clientId,
-        uuid: `${name}-${generateRandomId()}`,
-        resolve,
-        reject,
-        signal: options.signal,
+        mode,
+        uuid: name + "-" + generateRandomId(),
+        clientId: this._clientId,
       };
-
-      const resolveWithCB = self._resolveWithCB(cb, resolve, reject);
-
-      let heldLockSet = self._heldLockSet();
-      let heldLock = heldLockSet.find((e) => {
-        return e.name === request.name;
-      });
-      const requestLockQueue = self._requestLockQueueMap()[request.name] || [];
-
-      // handle request options
-      if (options.steal === true) {
-        // one held lock or multiple shared locks of this source should be remove
-        heldLockSet = heldLockSet.filter((e) => e.name !== request.name);
-        heldLock = heldLockSet.find((e) => {
-          return e.name === request.name;
-        });
-      } else if (options.ifAvailable === true) {
-        if (
-          (heldLock &&
-            !(
-              heldLock.mode === LOCK_MODE.SHARED &&
-              request.mode === LOCK_MODE.SHARED
-            )) ||
-          requestLockQueue.length
-        ) {
-          return resolveWithCB(null);
-        } else {
-          return self._handleNewHeldLock(request, resolveWithCB);
-        }
-      }
-
-      self._handleHeldLockAndRequest(
-        heldLock,
-        request,
-        resolveWithCB,
-        requestLockQueue,
-        heldLockSet
-      );
+      const request: Request = { info, cb, resolve, reject, signal };
+      this.enqueue(request, options).catch(reject);
     });
   }
 
-  // add async for align with native api and type
-  public async query() {
-    return this._query();
-  }
+  // 抢占只移除同名持有者，其他请求保持排队顺序。ifAvailable 不能越过已有等待者。
+  private async enqueue(request: Request, options: LockOptions) {
+    const { info, signal } = request;
+    let unavailable = false;
+    if (this.closed) throw this.expiredError();
+    this.store.join(this._clientId, this.leave);
+    let cleaned = false;
+    const state = await this.store.transact((s) => {
+      if (this.closed) throw this.expiredError();
+      this.checkLegacyLocks();
+      if (signal?.aborted) throw abortReason(signal);
+      cleaned = this.cleanup(s);
+      if (!s.clients.includes(this._clientId)) {
+        this.startHeartBeat();
+        s.clients.push(this._clientId);
+      }
+      if (options.steal) {
+        s.held = s.held.filter((lock) => lock.name !== info.name);
+        s.held.push(info);
+      } else {
+        s.pending.push(info);
+        this.grant(info.name, s);
+        if (options.ifAvailable && s.pending.includes(info)) {
+          s.pending.pop();
+          unavailable = true;
+        }
+      }
+      return true;
+    });
 
-  private _pushToLockRequestQueueMap(request: Request) {
-    const requestQueueMap = this._requestLockQueueMap();
-    const requestQueue = requestQueueMap[request.name] || [];
-    requestQueueMap[request.name] = [...requestQueue, request];
-
-    this._storeRequestLockQueueMap(requestQueueMap);
-    return request;
-  }
-
-  private _pushToHeldLockSet(
-    request: Request,
-    currentHeldLockSet = this._heldLockSet()
-  ) {
-    const heldLockSet = [...currentHeldLockSet, request];
-    this._storeHeldLockSet(heldLockSet);
-    return request;
-  }
-
-  // 任意 DOMString 都可以作为队列键，包括 __proto__ 和 constructor。
-  private _requestLockQueueMap(): RequestQueueMap {
-    const requestQueueMap = getStorageItem(STORAGE_KEYS.REQUEST_QUEUE_MAP);
-    return Object.assign(
-      Object.create(null),
-      JSON.parse(requestQueueMap || "{}")
-    );
-  }
-
-  private _heldLockSet(): LocksInfo {
-    const heldLockSet = getStorageItem(STORAGE_KEYS.HELD_LOCK_SET);
-    return (heldLockSet && JSON.parse(heldLockSet)) || [];
-  }
-
-  // 被抢占的回调仍可能结束，此时释放操作应保留抢占者的锁和队列。
-  private _updateHeldAndRequestLocks(request: Request) {
-    const heldLockSet = this._heldLockSet();
-    const heldLockIndex = heldLockSet.findIndex(
-      (lock) => lock.uuid === request.uuid
-    );
-    if (heldLockIndex === -1) {
-      this._handleHeldLockBeSteal(request);
+    if (this.closed) throw this.expiredError();
+    this.probeClients(state);
+    // 普通入队不会改变其他窗口的持有者，只有回收或抢占需要唤醒它们。
+    if (cleaned || options.steal) this.notify();
+    if (unavailable) {
+      this.apply(state);
+      const cb = request.cb;
+      request.resolve(cb(null));
       return;
     }
+    this.active.set(info.uuid, request);
+    if (signal) {
+      const abort = () => this.abort(request, signal);
+      signal.addEventListener("abort", abort);
+      request.closeSignal = () => signal.removeEventListener("abort", abort);
+      if (signal.aborted) abort();
+    }
+    this.apply(state);
+  }
 
-    heldLockSet.splice(heldLockIndex, 1);
-    const requestLockQueueMap = this._requestLockQueueMap();
-    if (
-      this._grantPendingLocks(request.name, heldLockSet, requestLockQueueMap)
-    ) {
-      this._storeHeldLockSetAndRequestLockQueueMap(
-        heldLockSet,
-        requestLockQueueMap
-      );
-    } else {
-      this._storeHeldLockSet(heldLockSet);
+  // 从同一个事务读取持有者和等待者，避免 query 看见授予前后的混合状态。
+  public async query(): Promise<LockManagerSnapshot> {
+    this.checkLegacyLocks();
+    const state = await this.store.transact();
+    this.probeClients(state);
+    return { held: state.held, pending: state.pending };
+  }
+
+  // 同名请求按顺序处理。首个不兼容的请求会挡住后续请求。
+  private grant(name: string, state: LockState) {
+    let holder = state.held.find((lock) => lock.name === name);
+    let blocked = false;
+    state.pending = state.pending.filter((lock) => {
+      if (blocked || lock.name !== name) return true;
+      if (
+        holder &&
+        (holder.mode === LOCK_MODE.EXCLUSIVE ||
+          lock.mode === LOCK_MODE.EXCLUSIVE)
+      ) {
+        blocked = true;
+        return true;
+      }
+      state.held.push(lock);
+      holder = lock;
+      return false;
+    });
+  }
+
+  // 提交后才通知其他窗口。通知写入失败时它们仍会在下一次心跳读取已提交的结果。
+  private notify() {
+    try {
+      setStorageItem(CHANGE_KEY, generateRandomId());
+    } catch {
+      // 事务已提交，通知失败不能撤销授予。
     }
   }
 
-  // 按队首请求与同名持有锁的兼容性授予锁。连续的共享请求可以一起获批。
-  private _grantPendingLocks(
-    name: string,
-    heldLockSet: LocksInfo,
-    requestLockQueueMap: RequestQueueMap
-  ): boolean {
-    const queue = requestLockQueueMap[name] || [];
-    const head = queue[0];
-    if (
-      !head ||
-      heldLockSet.some(
-        (lock) =>
-          lock.name === name &&
-          (head.mode === LOCK_MODE.EXCLUSIVE ||
-            lock.mode === LOCK_MODE.EXCLUSIVE)
-      )
-    ) {
-      return false;
+  // 队列与持有集合原子更新。存活客户端的请求从两者中消失，说明授予之后被抢占了。
+  private apply(state: LockState) {
+    const held = new Set(state.held.map((lock) => lock.uuid));
+    const pending = new Set(state.pending.map((lock) => lock.uuid));
+    this.failedReleases.forEach((id) => {
+      if (!held.has(id) && !pending.has(id)) this.failedReleases.delete(id);
+    });
+    if (!state.clients.includes(this._clientId)) {
+      this.expireRequests();
+      return;
     }
+    this.active.forEach((request, uuid) => {
+      if (pending.has(uuid)) return;
+      if (!held.has(uuid)) {
+        this.active.delete(uuid);
+        request.reject(this.stealError());
+      }
+      if (!request.started) {
+        request.started = true;
+        request.closeSignal?.();
+        this.run(request).then(request.resolve, request.reject);
+      }
+    });
+  }
 
-    let count = 1;
-    if (head.mode === LOCK_MODE.SHARED) {
-      const firstExclusive = queue.findIndex(
-        (lock) => lock.mode === LOCK_MODE.EXCLUSIVE
-      );
-      count = firstExclusive === -1 ? queue.length : firstExclusive;
+  private stealError() {
+    return new DOMException(
+      "Lock broken by another request with the 'steal' option.",
+      "AbortError"
+    );
+  }
+
+  // 回调成功和失败都先提交释放。抢占通知晚到时，事务中的 UUID 检查仍能识别抢占。
+  private async run(request: Request) {
+    const { name, mode, uuid } = request.info;
+    try {
+      const callback = request.cb;
+      return await callback({ name, mode });
+    } finally {
+      if (this.active.delete(uuid) && !(await this.remove(request.info))) {
+        throw this.stealError();
+      }
     }
-    queue.slice(0, count).forEach((lock) => heldLockSet.push(lock));
-    requestLockQueueMap[name] = queue.slice(count);
+  }
+
+  // 删除已结束或已取消的请求。若写入失败，心跳或下一次申请会重试，避免残留锁永久阻塞队列。
+  private async remove({ uuid, name }: LockInfo) {
+    let removed = false;
+    const state = await this.store
+      .transact((s) => {
+        const list = s.held.some((l) => l.uuid === uuid) ? s.held : s.pending;
+        const index = list.findIndex((l) => l.uuid === uuid);
+        if (index < 0) return false;
+        list.splice(index, 1);
+        this.grant(name, s);
+        removed = true;
+        return true;
+      })
+      .catch((error) => {
+        this.failedReleases.add(uuid);
+        throw error;
+      });
+    this.apply(state);
+    if (removed) this.notify();
+    return removed;
+  }
+
+  // 通知到达前可能已授予锁，此时取消仍需移除持有记录。
+  private abort(request: Request, signal: AbortSignal) {
+    request.closeSignal?.();
+    this.active.delete(request.info.uuid);
+    this.remove(request.info).then(
+      () => request.reject(abortReason(signal)),
+      request.reject
+    );
+  }
+
+  private expiredError() {
+    return new DOMException("The lock's client expired.", "AbortError");
+  }
+
+  // 已失去客户端身份的窗口不能在延迟通知到达时执行原回调。
+  private expireRequests() {
+    this.active.forEach((request) => {
+      request.closeSignal?.();
+      request.reject(this.expiredError());
+    });
+    this.active.clear();
+  }
+
+  // 心跳超时只触发检查。删除空数据库成功，才说明该页面不再持有连接。
+  // 页面忙时删除会等到连接关闭，不能让它阻塞锁状态的事务。
+  private probeClients(state: LockState) {
+    if (this.closed) return;
+    state.clients.forEach((id) => {
+      if (
+        id === this._clientId ||
+        this.probes.has(id) ||
+        !id.startsWith(LIB_PREFIX + "-clientId-")
+      )
+        return;
+      try {
+        const stamp = getStorageItem(id);
+        if (stamp && Date.now() - Number(stamp) <= 3100) return;
+        const probe = window.indexedDB.deleteDatabase(id);
+        this.probes.add(id);
+        probe.onerror = () => this.probes.delete(id);
+        probe.onsuccess = () => {
+          this.refresh(true, id).then(() => this.probes.delete(id));
+        };
+      } catch {
+        // 无法核实连接是否关闭时保留锁，下一次心跳可重新检查。
+      }
+    });
+  }
+
+  // 只清理确认退出的客户端和写入失败的释放操作，并重新检查受影响的队列。
+  private cleanup(state: LockState, departed?: string) {
+    if (!departed && !this.failedReleases.size) return false;
+    const names = new Set<string>();
+    const keep = (lock: LockInfo) => {
+      if (lock.clientId !== departed && !this.failedReleases.has(lock.uuid))
+        return true;
+      names.add(lock.name);
+      return false;
+    };
+    state.clients = state.clients.filter((id) => id !== departed);
+    state.held = state.held.filter(keep);
+    state.pending = state.pending.filter(keep);
+    names.forEach((name) => this.grant(name, state));
+    if (departed) removeStorageItem(departed);
     return true;
   }
 
-  private _handleHeldLockAndRequest(
-    heldLock: LockInfo | undefined,
-    request: Request,
-    resolveWithCB: ResolveWithCallback,
-    requestLockQueue: LocksInfo,
-    heldLockSet: LocksInfo
-  ) {
-    if (heldLock) {
-      if (heldLock.mode === LOCK_MODE.EXCLUSIVE) {
-        this._handleNewLockRequest(request, resolveWithCB);
-      } else if (heldLock.mode === LOCK_MODE.SHARED) {
-        // if this request lock is shared lock and is first request lock of this queue, then push held locks set
-        if (
-          request.mode === LOCK_MODE.SHARED &&
-          requestLockQueue.length === 0
-        ) {
-          this._handleNewHeldLock(request, resolveWithCB, heldLockSet);
-        } else {
-          this._handleNewLockRequest(request, resolveWithCB);
-        }
-      }
-    } else {
-      this._handleNewHeldLock(request, resolveWithCB, heldLockSet);
-    }
-  }
-
-  // 移除排队请求后重新检查队首。独占请求取消后，共享请求可以与当前持有者并行。
-  private _abortPending(request: Request, unsubscribe: () => void) {
-    request.reject(abortReason(request.signal!));
-    const queues = this._requestLockQueueMap();
-    const queue = queues[request.name] || [];
-    const index = queue.findIndex((lock) => lock.uuid === request.uuid);
-    // 如果另一页面已授予锁，保留通知监听，由 _runHeldLockCallback 释放持有记录。
-    if (index === -1) return;
-    unsubscribe();
-    queue.splice(index, 1);
-    const held = this._heldLockSet();
-    if (this._grantPendingLocks(request.name, held, queues)) {
-      this._storeHeldLockSetAndRequestLockQueueMap(held, queues);
-    } else {
-      this._storeRequestLockQueueMap(queues);
-    }
-  }
-
-  // 在微任务中运行回调，等持有记录移除后再兑现 request() 返回的 Promise。
-  private _resolveWithCB(
-    cb: LockGrantedCallback,
-    resolve: (value?: unknown) => void,
-    reject: (reason?: any) => void
-  ): ResolveWithCallback {
-    return (lock, release, canRunCallback) =>
-      Promise.resolve()
-        .then(async () => {
-          if (canRunCallback && !canRunCallback()) return;
-          try {
-            return await cb(lock);
-          } finally {
-            release?.();
-          }
-        })
-        .then(resolve, reject);
-  }
-
-  private async _handleNewHeldLock(
-    request: Request,
-    resolveWithCB: ResolveWithCallback,
-    currentHeldLockSet?: LocksInfo
-  ) {
-    this._pushToHeldLockSet(request, currentHeldLockSet);
-
-    await this._runHeldLockCallback(request, resolveWithCB);
-  }
-
-  // 回调运行期间持续监听抢占，使 request() 可以在回调结束前拒绝。
-  private async _runHeldLockCallback(
-    request: Request,
-    resolveWithCB: ResolveWithCallback
-  ) {
-    // 两种授予路径都按任务顺序调用回调，避免排队的请求抢在已授予的异名锁之前。
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    if (request.signal?.aborted) {
-      request.reject(abortReason(request.signal));
-      this._updateHeldAndRequestLocks(request);
-      return;
-    }
-
-    // 抢占后的回调仍可执行。心跳回收的客户端不能凭旧授予通知开始操作资源。
-    const canRunCallback = () => {
-      if (this._isInHeldLockSet(request.uuid)) return true;
-
-      unsubscribe();
-      if (this._getClientIds().includes(request.clientId)) {
-        this._handleHeldLockBeSteal(request);
-        return true;
-      }
-      request.reject(
-        new DOMException("The lock's client expired.", "AbortError")
-      );
-      return false;
-    };
-    const unsubscribe = onStorageChange(
-      STORAGE_KEYS.HELD_LOCK_SET,
-      canRunCallback
-    );
-
-    return resolveWithCB(
-      { name: request.name, mode: request.mode },
-      () => {
-        unsubscribe();
-        this._updateHeldAndRequestLocks(request);
-      },
-      canRunCallback
-    );
-  }
-
-  private _handleHeldLockBeSteal(request: Request) {
-    request.reject(
-      new DOMException(
-        "Lock broken by another request with the 'steal' option.",
-        "AbortError"
+  // 延迟或乱序的事件不能直接触发回调。读取失败时保留请求，由下次心跳重试。
+  private async refresh(cleanup = false, departed?: string) {
+    let changed = false;
+    const state = await this.store
+      .transact(
+        cleanup
+          ? (s) => {
+              changed = this.cleanup(s, departed);
+              return changed;
+            }
+          : undefined
       )
-    );
-  }
-
-  private _storeHeldLockSet(heldLockSet: LocksInfo) {
-    setStorageItem(STORAGE_KEYS.HELD_LOCK_SET, JSON.stringify(heldLockSet));
-  }
-
-  private _storeRequestLockQueueMap(requestLockQueueMap: RequestQueueMap) {
-    setStorageItem(
-      STORAGE_KEYS.REQUEST_QUEUE_MAP,
-      JSON.stringify(requestLockQueueMap)
-    );
-  }
-
-  private _isInHeldLockSet(uuid: string) {
-    return this._heldLockSet().some((e) => e.uuid === uuid);
-  }
-
-  // 等待任一页面把该请求放入持有集合，再切换到持有期间的抢占监听。
-  private _handleNewLockRequest(
-    request: Request,
-    resolveWithCB: ResolveWithCallback
-  ) {
-    this._pushToLockRequestQueueMap(request);
-    const abort = () => this._abortPending(request, unsubscribe);
-    // 按通知中的快照识别授予，避免后续抢占已覆盖 localStorage 时漏掉该请求。
-    const unsubscribe = onStorageChange(STORAGE_KEYS.HELD_LOCK_SET, (value) => {
-      const heldLockSet: LocksInfo = (value && JSON.parse(value)) || [];
-      if (heldLockSet.some((lock) => lock.uuid === request.uuid)) {
-        unsubscribe();
-        request.signal?.removeEventListener("abort", abort);
-        void this._runHeldLockCallback(request, resolveWithCB);
-      }
-    });
-    request.signal?.addEventListener("abort", abort, { once: true });
-  }
-
-  private _storeHeldLockSetAndRequestLockQueueMap(
-    heldLockSet: LocksInfo,
-    requestLockQueueMap: RequestQueueMap
-  ) {
-    this._storeHeldLockSet(heldLockSet);
-    this._storeRequestLockQueueMap(requestLockQueueMap);
-  }
-
-  private _query() {
-    const queryResult: LockManagerSnapshot = {
-      held: this._heldLockSet(),
-      pending: [],
-    };
-    const requestLockQueueMap = this._requestLockQueueMap();
-    for (const name in requestLockQueueMap) {
-      const requestLockQueue = requestLockQueueMap[name];
-      queryResult.pending = queryResult.pending.concat(requestLockQueue);
-    }
-    return queryResult;
-  }
-
-  private _onPageHide() {
-    window.addEventListener("pagehide", (event) => {
-      if (!event.persisted) {
-        this._cleanClientLocksByClientId(this._clientId);
-      }
-    });
-  }
-
-  // 先移除离开客户端的所有请求，再用剩余持有锁判断队列能否继续。
-  private _cleanClientLocksByClientId(clientId: string) {
-    const requestLockQueueMap = this._requestLockQueueMap();
-    this._cleanRequestLockQueueByClientId(requestLockQueueMap, clientId);
-
-    const releasedNames = new Set<string>();
-    const heldLockSet = this._heldLockSet().filter((lock) => {
-      if (lock.clientId !== clientId) return true;
-      releasedNames.add(lock.name);
-      return false;
-    });
-    releasedNames.forEach((name) => {
-      this._grantPendingLocks(name, heldLockSet, requestLockQueueMap);
-    });
-    this._storeHeldLockSetAndRequestLockQueueMap(
-      heldLockSet,
-      requestLockQueueMap
-    );
-  }
-
-  private _cleanRequestLockQueueByClientId(
-    requestLockQueueMap: RequestQueueMap,
-    clientId: string
-  ) {
-    for (const sourceName in requestLockQueueMap) {
-      const requestLockQueue = requestLockQueueMap[sourceName];
-      requestLockQueueMap[sourceName] = requestLockQueue.filter(
-        (requestLock) => requestLock.clientId !== clientId
-      );
-    }
-  }
-
-  private _cleanUnliveClientLocks() {
-    const uniqueClientIds = [...new Set(this._getClientIds())];
-    const expiredClientIds = new Set(
-      uniqueClientIds.filter((clientId) => {
-        const timeStamp = getStorageItem(clientId);
-        return !timeStamp || Date.now() - Number(timeStamp) > 3100;
-      })
-    );
-    if (!expiredClientIds.size) return;
-
-    // 先注销过期客户端，随后发布的持有集合变更才能与显式抢占区分开。
-    this._storeClientIds(
-      uniqueClientIds.filter((clientId) => !expiredClientIds.has(clientId))
-    );
-    expiredClientIds.forEach((clientId) => {
-      removeStorageItem(clientId);
-      this._cleanClientLocksByClientId(clientId);
-    });
+      .catch(() => undefined);
+    if (!state) return;
+    if (cleanup) this.probeClients(state);
+    this.apply(state);
+    if (changed) this.notify();
   }
 }

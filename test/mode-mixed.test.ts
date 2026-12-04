@@ -1,14 +1,13 @@
-import { createWebLocksInstance, defer, generateRandomId } from "./helpers";
+import {
+  createWebLocksInstance,
+  defer,
+  generateRandomId,
+  trackClientConnections,
+} from "./helpers";
 import { HeartBeat } from "../src/heartBeat";
 import { LockManager } from "../src/polyfill";
 
 describe("Web Locks API: Mixed Modes", () => {
-  afterEach(() => {
-    window.dispatchEvent(new Event("pagehide"));
-    jest.restoreAllMocks();
-    jest.useRealTimers();
-  });
-
   test("An exclusive request waits for the last shared holder to release", async () => {
     const webLocks = createWebLocksInstance();
     const name = generateRandomId();
@@ -104,7 +103,9 @@ describe("Web Locks API: Mixed Modes", () => {
 
   test("Cleaning a stale client preserves the exclusive request while another client holds a shared lock", async () => {
     jest.useFakeTimers();
+    const disconnect = trackClientConnections();
     jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
+    jest.spyOn(HeartBeat.prototype, "detect").mockImplementationOnce(() => {});
     const staleClient = createWebLocksInstance();
     const activeClient = new LockManager();
     const name = generateRandomId();
@@ -117,6 +118,9 @@ describe("Web Locks API: Mixed Modes", () => {
       { mode: "shared" },
       () => stale.promise
     );
+    const {
+      held: [staleLock],
+    } = await staleClient.query();
     const activeRequest = activeClient.request(
       name,
       { mode: "shared" },
@@ -130,19 +134,21 @@ describe("Web Locks API: Mixed Modes", () => {
     ]);
 
     try {
-      await jest.advanceTimersByTimeAsync(2000);
+      const before = await activeClient.query();
+      expect(before.held).toHaveLength(2);
+      expect(before.pending).toHaveLength(1);
+      disconnect(staleLock.clientId);
+      await jest.advanceTimersByTimeAsync(4000);
+      await expect(staleRequest).rejects.toMatchObject({ name: "AbortError" });
       const { held, pending } = await activeClient.query();
-      expect(
-        held.filter((lock) => lock.name === name).map((lock) => lock.mode)
-      ).toEqual(["shared"]);
-      expect(pending).toContainEqual(
-        expect.objectContaining({ name, mode: "exclusive" })
+      expect(held).toEqual(
+        before.held.filter((lock) => lock.clientId !== staleLock.clientId)
       );
+      expect(pending).toEqual(before.pending);
       expect(exclusive).not.toHaveBeenCalled();
     } finally {
       stale.resolve();
       active.resolve();
-      await jest.advanceTimersByTimeAsync(1);
       await requests;
     }
     expect(exclusive).toHaveBeenCalledTimes(1);
