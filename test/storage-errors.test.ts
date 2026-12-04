@@ -16,6 +16,27 @@ function abortNextWrite() {
 }
 
 describe("Web Locks API: unavailable lock storage", () => {
+  test("Denied storage rejects once without starting a heartbeat", async () => {
+    jest.useFakeTimers();
+    const denied = new DOMException("Access denied", "SecurityError");
+    const get = jest
+      .spyOn(window, "localStorage", "get")
+      .mockImplementation(() => {
+        throw denied;
+      });
+    const manager = createWebLocksInstance();
+    try {
+      await expect(manager.query()).rejects.toBe(denied);
+      await expect(manager.request("x", jest.fn())).rejects.toBe(denied);
+      get.mockClear();
+      await jest.advanceTimersByTimeAsync(4000);
+      window.dispatchEvent(new Event("pagehide"));
+      expect(get).not.toHaveBeenCalled();
+    } finally {
+      get.mockRestore();
+    }
+  });
+
   test("Missing IndexedDB rejects requests and queries without granting a lock", async () => {
     Object.defineProperty(window, "indexedDB", { value: undefined });
     const manager = createWebLocksInstance();

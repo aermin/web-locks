@@ -62,27 +62,23 @@ export class LockManager {
   private failedReleases = new Set<string>();
   private closed = false;
   private leave: () => void;
+  private heartBeat?: HeartBeat;
   private probes = new Set<string>();
 
-  // storage 事件只唤醒等待者。心跳也检查数据库，覆盖提交后页面退出、没能发出通知的情况。
+  // storage 只唤醒等待者，实际的授予结果始终从已提交的事务中读取。
   private _init() {
     const unsubscribe = onStorageChange(CHANGE_KEY, () => {
       if (this.active.size) void this.refresh();
-    });
-    const heartBeat = new HeartBeat({ key: this._clientId });
-    heartBeat.start();
-    heartBeat.detect(() => {
-      if (this.active.size || this.failedReleases.size) void this.refresh(true);
     });
     // 页面退出和连接被强制关闭都终止该客户端，停止心跳以免阻止其他页面回收。
     const leave = () => {
       if (this.closed) return;
       this.closed = true;
       unsubscribe();
-      heartBeat.destroy();
+      this.heartBeat?.destroy();
       this.expireRequests();
       this.store.leave();
-      if (getStorageItem(this._clientId)) {
+      if (this.heartBeat) {
         removeStorageItem(this._clientId);
         void this.refresh(true, this._clientId);
       }
@@ -91,6 +87,17 @@ export class LockManager {
       if (!event.persisted) leave();
     });
     return leave;
+  }
+
+  // 只在首次成功写入心跳后启动定时器，避免查询或存储受限的页面持续写入。
+  private startHeartBeat() {
+    if (this.heartBeat) return;
+    window.localStorage.setItem(this._clientId, String(Date.now()));
+    this.heartBeat = new HeartBeat({ key: this._clientId });
+    this.heartBeat.start();
+    this.heartBeat.detect(() => {
+      if (this.active.size || this.failedReleases.size) void this.refresh(true);
+    });
   }
 
   // 旧版只读 localStorage。检测到旧版客户端或遗留锁时拒绝加入，避免并行授予两把独占锁。
@@ -147,7 +154,7 @@ export class LockManager {
       if (signal?.aborted) throw abortReason(signal);
       cleaned = this.cleanup(s);
       if (!s.clients.includes(this._clientId)) {
-        window.localStorage.setItem(this._clientId, String(Date.now()));
+        this.startHeartBeat();
         s.clients.push(this._clientId);
       }
       if (options.steal) {

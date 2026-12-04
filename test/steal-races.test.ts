@@ -28,11 +28,11 @@ function createDelayedClient() {
 describe("Web Locks API: steal notification races", () => {
   test("A grant followed by a steal before notification still invokes the callback once and rejects", async () => {
     const active = createWebLocksInstance();
-    const delayed = createDelayedClient();
     const name = generateRandomId();
     const release = defer();
     const blocker = active.request(name, () => release.promise);
     await active.query();
+    const delayed = createDelayedClient();
 
     const callback = jest.fn(() => neverSettledPromise);
     const result = delayed.manager.request(name, callback).catch((err) => err);
@@ -55,12 +55,12 @@ describe("Web Locks API: steal notification races", () => {
     jest.useFakeTimers();
     const disconnect = trackClientConnections();
     const active = createWebLocksInstance();
-    jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
-    const stale = createDelayedClient();
     const name = generateRandomId();
     const release = defer();
     const blocker = active.request(name, () => release.promise);
     await active.query();
+    jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
+    const stale = createDelayedClient();
 
     const callback = jest.fn(() => neverSettledPromise);
     const result = stale.manager.request(name, callback).catch((err) => err);
