@@ -5,7 +5,9 @@
 import { HeartBeat } from "../src/heartBeat";
 
 type BrowserLikeGlobal = {
-  window?: Pick<Window, "addEventListener">;
+  window?: Pick<Window, "addEventListener"> & {
+    localStorage: Pick<Storage, "setItem">;
+  };
   Storage: typeof Storage;
 };
 
@@ -16,6 +18,7 @@ browserGlobal.Storage = class Storage {} as unknown as typeof Storage;
 function setUpWindow() {
   browserGlobal.window = {
     addEventListener: jest.fn(),
+    localStorage: { setItem: jest.fn() },
   };
 }
 

@@ -5,7 +5,6 @@ import {
   setStorageItem,
   removeStorageItem,
 } from "./localStorageSubscribe";
-import { sleep } from "./sleep";
 
 const LOCK_MODE = {
   EXCLUSIVE: "exclusive",
@@ -34,6 +33,10 @@ export type Lock = {
 };
 
 type LockGrantedCallback = (lock?: Lock | null) => Promise<any> | any;
+type ResolveWithCallback = (
+  lock: Lock | null,
+  release?: () => void
+) => Promise<void>;
 
 export type LockInfo = Lock & {
   clientId: string;
@@ -91,9 +94,9 @@ export class LockManager {
   }
 
   private _init() {
-    this._storeThisClientId();
     const heartBeat = new HeartBeat({ key: this._clientId });
     heartBeat.start();
+    this._storeThisClientId();
     // Clean stale clients if pagehide does not fire or a client crashes.
     heartBeat.detect(() => this._cleanUnliveClientLocks());
     this._onPageHide();
@@ -399,7 +402,7 @@ export class LockManager {
   private _handleHeldLockAndRequest(
     heldLock: LockInfo | undefined,
     request: Request,
-    resolveWithCB: (args: Lock | null) => Promise<unknown>,
+    resolveWithCB: ResolveWithCallback,
     requestLockQueue: LocksInfo,
     heldLockSet: LocksInfo
   ) {
@@ -442,31 +445,27 @@ export class LockManager {
     };
   }
 
-  // let cb executed in Micro task
   private _resolveWithCB(
     cb: LockGrantedCallback,
     resolve: (value?: unknown) => void,
     reject: (reason?: any) => void
-  ) {
-    return (args: Lock | null) => {
-      return new Promise((_resolve) => {
-        new Promise((res) => res("")).then(async () => {
+  ): ResolveWithCallback {
+    // The request adopts the callback's result only after releasing the lock.
+    return (lock, release) =>
+      Promise.resolve()
+        .then(async () => {
           try {
-            const res = await cb(args);
-            _resolve(res);
-            resolve(res);
-          } catch (error) {
-            _resolve(error);
-            reject(error);
+            return await cb(lock);
+          } finally {
+            release?.();
           }
-        });
-      });
-    };
+        })
+        .then(resolve, reject);
   }
 
   private async _handleNewHeldLock(
     request: Request,
-    resolveWithCB: (args: Lock | null) => Promise<unknown>,
+    resolveWithCB: ResolveWithCallback,
     currentHeldLockSet?: LocksInfo
   ) {
     this._pushToHeldLockSet(request, currentHeldLockSet);
@@ -499,7 +498,7 @@ export class LockManager {
     };
     onStorageChange(STORAGE_KEYS.HELD_LOCK_SET, listener);
 
-    resolveWithCB({ name: request.name, mode: request.mode }).then(() => {
+    resolveWithCB({ name: request.name, mode: request.mode }, () => {
       callBackResolved = true;
       this._updateHeldAndRequestLocks(request);
     });
@@ -530,24 +529,20 @@ export class LockManager {
 
   private _handleNewLockRequest(
     request: Request,
-    resolveWithCB: (args: Lock | null) => Promise<unknown>
+    resolveWithCB: ResolveWithCallback
   ) {
     this._pushToLockRequestQueueMap(request);
     let heldLockWIP = false;
     const listener = async () => {
       if (!heldLockWIP && this._isInHeldLockSet(request.uuid)) {
         heldLockWIP = true;
-        await resolveWithCB({ name: request.name, mode: request.mode });
-        // check and handle if this held lock has been steal
-        if (!this._isInHeldLockSet(request.uuid)) {
-          this._handleHeldLockBeSteal(request);
-        }
-
-        if (request.mode === LOCK_MODE.SHARED) {
-          // Stagger concurrent releases of shared locks.
-          await sleep(Math.floor(Math.random() * 1000));
-        }
-        this._updateHeldAndRequestLocks(request);
+        await resolveWithCB({ name: request.name, mode: request.mode }, () => {
+          if (!this._isInHeldLockSet(request.uuid)) {
+            this._handleHeldLockBeSteal(request);
+            return;
+          }
+          this._updateHeldAndRequestLocks(request);
+        });
         return true;
       }
       return false;
@@ -576,8 +571,9 @@ export class LockManager {
     heldLockSet: LocksInfo,
     requestLockQueueMap: RequestQueueMap
   ) {
-    this._storeHeldLockSet(heldLockSet);
+    // A waiting client can start as soon as the held set changes.
     this._storeRequestLockQueueMap(requestLockQueueMap);
+    this._storeHeldLockSet(heldLockSet);
   }
 
   private _query() {
