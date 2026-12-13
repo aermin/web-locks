@@ -97,9 +97,11 @@ export class LockStore {
     return this.connection;
   }
 
-  // 必须在 get 的事件内完成修改和 put，避免 Safari 在异步间隙自动提交事务。
-  // Update the state and call put() inside the get() success handler. Safari can commit
-  // the transaction during an asynchronous gap.
+  // 读取、修改和写回锁状态必须共用一个读写事务。拆开后，两个标签页可能读到同一份
+  // 持有者名单，各自移除自己，后写入的名单会把另一个已释放的锁加回来。
+  // Keep the read, change and write in one readwrite transaction. With separate transactions,
+  // two tabs can read the same list of holders, each remove itself, and the last write
+  // can restore the lock the other tab released.
   async transact(change?: (state: LockState) => boolean): Promise<LockState> {
     const [db] = await Promise.all([this.database(), this.client]);
     return new Promise((resolve, reject) => {
@@ -116,6 +118,8 @@ export class LockStore {
       read.onsuccess = () => {
         state = read.result || { held: [], pending: [], clients: [] };
         try {
+          // 在 get() 的回调里同步调用 put()，避免 Safari 在异步间隙自动提交事务。
+          // Call put() synchronously in the get() handler so Safari cannot commit in an async gap.
           if (change?.(state)) store.put(state, "state");
         } catch (error) {
           tx.onabort = () => reject(error);
