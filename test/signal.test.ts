@@ -213,6 +213,100 @@ describe("Web Locks API: AbortSignal integration", () => {
     expect(got_lock).toBeTruthy();
   });
 
+  test("A synthetic abort event leaves the waiter pending until the controller aborts", async () => {
+    const manager = createWebLocksInstance();
+    const release = defer();
+    const blocker = manager.request("x", () => release.promise);
+    const controller = new AbortController();
+    const callback = jest.fn();
+    const waiter = manager.request(
+      "x",
+      { signal: controller.signal },
+      callback
+    );
+    const result = Promise.allSettled([waiter]);
+    try {
+      const before = await manager.query();
+      expect(before.pending).toHaveLength(1);
+      controller.signal.dispatchEvent(new Event("abort"));
+      expect((await manager.query()).pending).toEqual(before.pending);
+      controller.abort("canceled");
+      expect(await result).toEqual([
+        { status: "rejected", reason: "canceled" },
+      ]);
+      expect(callback).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await Promise.all([blocker, result]);
+    }
+  });
+
+  test("Stopping abort event propagation still cancels a pending request before release", async () => {
+    jest.useFakeTimers();
+    const manager = createWebLocksInstance();
+    const release = defer();
+    const blocker = manager.request("x", () => release.promise);
+    const controller = new AbortController();
+    controller.signal.addEventListener("abort", (event) =>
+      event.stopImmediatePropagation()
+    );
+    const callback = jest.fn();
+    const waiter = manager.request(
+      "x",
+      { signal: controller.signal },
+      callback
+    );
+    const result = Promise.allSettled([waiter]);
+    try {
+      expect((await manager.query()).pending).toHaveLength(1);
+      controller.abort("canceled");
+      // 持有者继续工作，等待方必须能在拿到锁之前通过心跳观察到取消。
+      await jest.advanceTimersByTimeAsync(2000);
+      expect((await manager.query()).pending).toHaveLength(0);
+      expect(await result).toEqual([
+        { status: "rejected", reason: "canceled" },
+      ]);
+      expect(callback).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await Promise.all([blocker, result]);
+    }
+  });
+
+  test("Microtasks between queued shared callbacks can cancel the next grant", async () => {
+    const manager = createWebLocksInstance();
+    const release = defer();
+    const blocker = manager.request("x", () => release.promise);
+    const controller = new AbortController();
+    const starts: number[] = [];
+    // 两层微任务都应在下一个回调前运行，后面的共享请求仍应按入队顺序启动。
+    const first = manager.request("x", { mode: "shared" }, () => {
+      starts.push(1);
+      queueMicrotask(() => queueMicrotask(() => controller.abort("canceled")));
+    });
+    const second = manager.request(
+      "x",
+      { mode: "shared", signal: controller.signal },
+      () => starts.push(2)
+    );
+    const third = manager.request("x", { mode: "shared" }, () =>
+      starts.push(3)
+    );
+    const fourth = manager.request("x", { mode: "shared" }, () =>
+      starts.push(4)
+    );
+    const results = Promise.allSettled([blocker, first, second, third, fourth]);
+    try {
+      expect((await manager.query()).pending).toHaveLength(4);
+    } finally {
+      release.resolve();
+    }
+    const outcomes = await results;
+    expect(outcomes[2]).toEqual({ status: "rejected", reason: "canceled" });
+    expect(starts).toEqual([1, 3, 4]);
+    expect(await manager.query()).toEqual({ held: [], pending: [] });
+  });
+
   test("Synchronously signaled abort", async () => {
     const webLocks = createWebLocksInstance();
     const sourceName = generateRandomId();

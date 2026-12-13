@@ -59,6 +59,7 @@ export class LockManager {
 
   private store = new LockStore();
   private active = new Map<string, Request>();
+  private scheduled = new Set<Request>();
   private failedReleases = new Set<string>();
   private closed = false;
   private leave: () => void;
@@ -185,7 +186,10 @@ export class LockManager {
     if (signal) {
       const abort = () => this.abort(request, signal);
       signal.addEventListener("abort", abort);
-      request.closeSignal = () => signal.removeEventListener("abort", abort);
+      request.closeSignal = () => {
+        signal.removeEventListener("abort", abort);
+        request.closeSignal = undefined;
+      };
       if (signal.aborted) abort();
     }
     this.apply(state);
@@ -239,18 +243,41 @@ export class LockManager {
       this.expireRequests();
       return;
     }
+    let deferCallback = this.scheduled.size > 0;
     this.active.forEach((request, uuid) => {
-      if (pending.has(uuid)) return;
+      if (pending.has(uuid)) {
+        // 其他监听器可以停止 abort 事件传播。排队期间也要能发现已取消的请求。
+        if (request.signal?.aborted) this.abort(request, request.signal);
+        return;
+      }
       if (!held.has(uuid)) {
         this.active.delete(uuid);
+        request.closeSignal?.();
         request.reject(this.stealError());
       }
-      if (!request.started) {
-        request.started = true;
-        request.closeSignal?.();
-        this.run(request).then(request.resolve, request.reject);
+      if (request.started || this.scheduled.has(request)) return;
+      if (deferCallback) {
+        // 每个授予回调独占一次任务，让前一个回调的所有微任务先运行。
+        this.scheduled.add(request);
+        setTimeout(() => {
+          if (this.scheduled.delete(request)) this.startCallback(request);
+        }, 0);
+      } else {
+        deferCallback = true;
+        this.startCallback(request);
       }
     });
+  }
+
+  // 授予与执行回调之间仍可取消。回调一旦开始，之后的 abort 不再影响它。
+  private startCallback(request: Request) {
+    if (request.signal?.aborted) {
+      this.abort(request, request.signal);
+      return;
+    }
+    request.started = true;
+    request.closeSignal?.();
+    this.run(request).then(request.resolve, request.reject);
   }
 
   private stealError() {
@@ -297,8 +324,9 @@ export class LockManager {
 
   // 通知到达前可能已授予锁，此时取消仍需移除持有记录。
   private abort(request: Request, signal: AbortSignal) {
+    if (!signal.aborted || !this.active.delete(request.info.uuid)) return;
+    this.scheduled.delete(request);
     request.closeSignal?.();
-    this.active.delete(request.info.uuid);
     this.remove(request.info).then(
       () => request.reject(abortReason(signal)),
       request.reject
@@ -311,6 +339,7 @@ export class LockManager {
 
   // 已失去客户端身份的窗口不能在延迟通知到达时执行原回调。
   private expireRequests() {
+    this.scheduled.clear();
     this.active.forEach((request) => {
       request.closeSignal?.();
       request.reject(this.expiredError());
