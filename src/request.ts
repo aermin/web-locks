@@ -30,6 +30,8 @@ export type RequestArgsCase2 = [
 const prefix = "Failed to execute 'request' on 'LockManager': ";
 
 // 用平台 getter 校验接口类型。同源 iframe 的信号也有效，但不属于本窗口的构造函数。
+// The platform getter accepts genuine signals from same-origin iframes, which have
+// their own AbortSignal constructor.
 function checkSignal(signal: AbortSignal) {
   try {
     Object.getOwnPropertyDescriptor(
@@ -42,6 +44,8 @@ function checkSignal(signal: AbortSignal) {
 }
 
 // Web IDL 按字典序读取并转换已声明的成员，包括继承的属性。转换失败后不再访问后续 getter。
+// Web IDL reads and converts declared members in lexicographic order, including
+// inherited properties. If conversion throws, later getters must not run.
 function readOptions(value: RequestArgsCase2[1]): LockOptions {
   if (
     value != null &&
@@ -65,6 +69,8 @@ function readOptions(value: RequestArgsCase2[1]): LockOptions {
 }
 
 // 在验证 Web Locks 的选项组合之前，按参数顺序执行 Web IDL 转换。异常由 request() 的 Promise 接收。
+// Apply Web IDL conversions in argument order before checking option combinations.
+// Conversion errors reject the promise returned by request().
 export function parseRequest(args: RequestArgsCase1 | RequestArgsCase2) {
   if (args.length < 2) {
     throw new TypeError(
@@ -112,6 +118,8 @@ export function parseRequest(args: RequestArgsCase1 | RequestArgsCase2) {
 }
 
 // 旧版 AbortSignal 没有 reason。null、false 等显式指定的原因必须原样返回。
+// Older AbortSignal implementations lack reason. Preserve explicit reasons such as null
+// and false.
 export function abortReason(signal: AbortSignal) {
   return signal.reason === undefined
     ? new DOMException("The request was aborted.", "AbortError")

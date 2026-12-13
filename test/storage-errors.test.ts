@@ -2,6 +2,8 @@ import { IDBObjectStore } from "fake-indexeddb";
 import { createWebLocksInstance, LockManager } from "./helpers";
 
 // 在 put 成功后、事务提交前回滚一次，区分单次写入成功与事务提交。
+// Abort one transaction after put succeeds but before it commits, so the test can
+// distinguish a successful write request from a committed transaction.
 function abortNextWrite() {
   const put = IDBObjectStore.prototype.put;
   jest.spyOn(IDBObjectStore.prototype, "put").mockImplementationOnce(function (
@@ -141,6 +143,8 @@ describe("Web Locks API: IndexedDB transaction rollback", () => {
   });
 
   // 退出页面也会写入数据库。等清理事务完成，避免下一次故障注入落在本次清理上。
+  // Leaving the page writes to the database. Wait for cleanup to finish so the next
+  // test's injected failure cannot abort this cleanup transaction.
   afterEach(async () => {
     window.dispatchEvent(new Event("pagehide"));
     await manager.query();
@@ -161,6 +165,7 @@ describe("Web Locks API: IndexedDB transaction rollback", () => {
 
   test("A failed release rejects and is retried before the next acquisition", async () => {
     // 获批后再注入故障，确保回滚的是释放事务。
+    // Inject the failure after the lock is granted so the release transaction rolls back.
     await expect(manager.request("x", abortNextWrite)).rejects.toMatchObject({
       name: "AbortError",
     });

@@ -20,6 +20,8 @@ export class HeartBeat {
   }
 
   // 首次写入成功后才注册监听和定时器，存储受限时可在下一次申请中重试。
+  // Install the listener and timers after the first heartbeat write succeeds so a later
+  // request can retry if storage was unavailable.
   start() {
     this._setLocalTime();
     window.addEventListener("pagehide", (event) => {

@@ -329,6 +329,8 @@ describe("Web Locks API: Mixed Modes", () => {
       );
 
       // 观察方持有另一把锁，它的检测定时器会在新客户端首次定时写入前读取心跳。
+      // The observer holds another lock. Its timer reads the new client's heartbeat
+      // before that client's first scheduled heartbeat write.
       const observed = defer();
       const getItem = Storage.prototype.getItem;
       jest.spyOn(Storage.prototype, "getItem").mockImplementation(function (

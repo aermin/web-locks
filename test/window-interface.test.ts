@@ -1,6 +1,8 @@
 import type { LockManager } from "../src/index";
 
 // 每个用例都重新执行入口，以便覆盖安全上下文和原生实现存在时的分支。
+// Reload the entry point for each test to exercise the secure-context and native
+// implementation checks.
 function load(secure: boolean) {
   Object.defineProperty(window, "isSecureContext", {
     value: secure,
@@ -12,6 +14,8 @@ function load(secure: boolean) {
 
 describe("Window Web Locks interface", () => {
   // pagehide 释放调度器和心跳，删除接口以便下个用例重新安装。
+  // Dispatch pagehide to stop the scheduler and heartbeat, then remove the interfaces so
+  // the next test can install them again.
   afterEach(() => {
     window.dispatchEvent(new Event("pagehide"));
     Reflect.deleteProperty(Navigator.prototype, "locks");
@@ -78,6 +82,8 @@ describe("Window Web Locks interface", () => {
       Object.getOwnPropertyDescriptor(Navigator.prototype, "locks")?.set
     ).toBeUndefined();
     // 只有在回调期间查询，才能检查持有记录对外暴露的字段。
+    // Query inside the callback while the lock is held to inspect the fields exposed in
+    // the held record.
     await manager.request("x", async (lock) => {
       expect(lock).toBeInstanceOf(window.Lock);
       expect(Reflect.set(lock!, "mode", "shared")).toBe(false);
@@ -91,6 +97,8 @@ describe("Window Web Locks interface", () => {
   test("DOMString conversion gives 42 and '42' the same resource", async () => {
     const manager = load(true);
     // 用 ifAvailable 检查两个输入是否竞争同一个锁，避免嵌套等待。
+    // Use ifAvailable to check whether both inputs compete for the same lock without
+    // making the inner request wait.
     await manager.request(42 as unknown as string, async (lock) => {
       expect(lock?.name).toBe("42");
       expect(
@@ -109,6 +117,8 @@ describe("Window Web Locks interface", () => {
       }),
       {
         // 记录继承属性的访问顺序，保证字典转换没有复制其他字段。
+        // Track the order of property reads, including inherited properties, to verify
+        // that dictionary conversion reads only the declared members.
         get(target, key) {
           reads.push(String(key));
           return Reflect.get(target, key);
@@ -120,6 +130,8 @@ describe("Window Web Locks interface", () => {
     expect(reads).toEqual(["ifAvailable", "mode", "signal", "steal"]);
 
     // 已持有独占锁时，非零的 ifAvailable 应立即让回调收到 null。
+    // With the exclusive lock held, a nonzero ifAvailable value should pass null to the
+    // callback without waiting for the lock.
     await manager.request("x", async () => {
       expect(await manager.request("x", options, (lock) => lock)).toBeNull();
     });

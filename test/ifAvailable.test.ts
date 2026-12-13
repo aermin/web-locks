@@ -28,6 +28,8 @@ describe("Web Locks API: ifAvailable option", () => {
         active.request("x", { ifAvailable: true }, (lock) => lock);
       expect(await attempt()).toBeNull();
       // 原请求收到回收通知时，删除持有记录的事务已经提交。
+      // The transaction that removes the held record commits before the original request
+      // receives the notification that its lock was reclaimed.
       expect(await result).toMatchObject({ name: "AbortError" });
       expect(await attempt()).toEqual({ name: "x", mode: "exclusive" });
     } finally {

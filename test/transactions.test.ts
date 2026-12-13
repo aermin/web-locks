@@ -18,6 +18,8 @@ describe("Web Locks API: concurrent transactions from distinct clients", () => {
     const blocked = defer();
     const remove = indexedDB.deleteDatabase.bind(indexedDB);
     // 等到真实的 blocked 事件，确保后面的申请和释放发生在存活探测尚未结束时。
+    // Wait for the actual blocked event so the next request and release run while the
+    // liveness probe is still pending.
     const probe = jest
       .spyOn(indexedDB, "deleteDatabase")
       .mockImplementation((name) => {
@@ -81,6 +83,7 @@ describe("Web Locks API: concurrent transactions from distinct clients", () => {
     await holder.query();
 
     // 让等待方收不到任何通知，只有它自己的心跳能发现已提交的授予。
+    // Suppress notifications so only the waiter's heartbeat can detect the committed grant.
     jest
       .spyOn(storage, "onStorageChange")
       .mockImplementationOnce(() => () => {});
@@ -117,6 +120,8 @@ describe("Web Locks API: concurrent transactions from distinct clients", () => {
     const finish = defer();
     const failure = new Error("reader failed");
     // 用同一个 Promise 同时结束两个已获批的回调，让两个连接并发提交释放事务。
+    // Finish both shared lock callbacks with the same promise so the two connections
+    // submit their release transactions concurrently.
     const first = a.request("same", { mode: "shared" }, async () => {
       firstStarted.resolve();
       await finish.promise;

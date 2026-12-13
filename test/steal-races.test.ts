@@ -10,6 +10,8 @@ import {
 } from "./helpers";
 
 // 暂存该客户端收到的通知并停用轮询，模拟其他页面已提交事务但本页尚未处理事件。
+// Buffer this client's notifications and disable polling to simulate another page
+// committing a transaction before this page handles the event.
 function createDelayedClient() {
   const events: Array<() => void> = [];
   const subscribe = storage.onStorageChange;
@@ -69,6 +71,8 @@ describe("Web Locks API: steal notification races", () => {
     const replace = defer();
     const granted = defer();
     // 后继回调启动说明回收已提交，此时才向旧持有者投递积压的通知。
+    // The next callback starts after the transaction reclaiming the lock has committed.
+    // Wait for that callback before replaying the former holder's notifications.
     const replacement = jest.fn(() => {
       granted.resolve();
       return replace.promise;
@@ -102,6 +106,8 @@ describe("Web Locks API: steal notification races", () => {
       const started = defer();
       const release = defer();
       // 等另一客户端抢占后再结束回调，验证释放事务能识别锁已被抢占。
+      // Let the callback finish after another client steals the lock to verify that the
+      // release transaction detects the steal.
       const request = delayed.manager.request(name, async () => {
         started.resolve();
         await release.promise;
@@ -148,6 +154,8 @@ describe("Web Locks API: steal notification races", () => {
     release.resolve();
     await ran.promise;
     // 等回调完成，但不等 request() 兑现，确保下一任务中的抢占不会覆盖结果。
+    // Wait for the callback to finish without awaiting request(). A steal in the next
+    // task should preserve the callback's result.
     await sleep(0);
     const thief = webLocks.request(name, { steal: true }, () => {});
     await Promise.all([blocker, thief, expect(request).resolves.toBe("ok")]);

@@ -127,6 +127,8 @@ describe("Web Locks API: AbortSignal integration", () => {
     const name = generateRandomId();
     const controller = new AbortController();
     // 在共享回调返回前等待第二个共享请求，以验证取消操作本身会推进队列。
+    // Wait for the second shared request inside the first callback to verify that
+    // aborting the exclusive waiter advances the queue on its own.
     await webLocks.request(name, { mode: "shared" }, async () => {
       const callback = jest.fn();
       const writer = webLocks.request(
@@ -261,6 +263,8 @@ describe("Web Locks API: AbortSignal integration", () => {
       expect((await manager.query()).pending).toHaveLength(1);
       controller.abort("canceled");
       // 持有者继续工作，等待方必须能在拿到锁之前通过心跳观察到取消。
+      // The holder keeps the lock, so the waiter must detect the abort on a heartbeat
+      // before it can acquire the lock.
       await jest.advanceTimersByTimeAsync(2000);
       expect((await manager.query()).pending).toHaveLength(0);
       expect(await result).toEqual([
@@ -280,6 +284,8 @@ describe("Web Locks API: AbortSignal integration", () => {
     const controller = new AbortController();
     const starts: number[] = [];
     // 两层微任务都应在下一个回调前运行，后面的共享请求仍应按入队顺序启动。
+    // Both nested microtasks must run before the next callback. The remaining shared
+    // requests must still start in queue order.
     const first = manager.request("x", { mode: "shared" }, () => {
       starts.push(1);
       queueMicrotask(() => queueMicrotask(() => controller.abort("canceled")));

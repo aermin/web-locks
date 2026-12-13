@@ -6,6 +6,8 @@ const STORE = "locks";
 const DATABASE = "$navigator.locks";
 
 // 部分 Safari 14 版本首次 open 不会触发任何事件。超时后拒绝请求，不能切换到另一套锁。
+// Some Safari 14 versions fire no events on the first open. Reject on timeout so all
+// windows continue to use the same lock store.
 function openDatabase(name: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (!window.indexedDB) {
@@ -42,6 +44,8 @@ export class LockStore {
   private client?: Promise<IDBDatabase>;
 
   // 客户端登记前必须持有独立连接。此连接不响应 versionchange 关闭，否则检查方会误判页面已退出。
+  // Open a dedicated client connection before registration. Keep it open on
+  // versionchange so a probe cannot mistake a live page for one that has exited.
   join(id: string, onClose: () => void) {
     if (this.client) return;
     this.client = openDatabase(id).then(
@@ -57,6 +61,8 @@ export class LockStore {
   }
 
   // 非缓存退出时释放连接，也清理尚未完成登记的空数据库。
+  // When the page exits without entering the back-forward cache, close the connection
+  // and remove the empty database even if registration is still in progress.
   leave() {
     this.client
       ?.then((db) => {
@@ -67,6 +73,8 @@ export class LockStore {
   }
 
   // 同一窗口的调用共用打开请求，保证冷启动时 request 和 query 也按调用顺序建事务。
+  // Share the pending open within a window so request() and query() create transactions
+  // in call order even on first use.
   private database() {
     if (!this.connection) {
       this.connection = openDatabase(DATABASE).then(
@@ -90,6 +98,8 @@ export class LockStore {
   }
 
   // 必须在 get 的事件内完成修改和 put，避免 Safari 在异步间隙自动提交事务。
+  // Update the state and call put() inside the get() success handler. Safari can commit
+  // the transaction during an asynchronous gap.
   async transact(change?: (state: LockState) => boolean): Promise<LockState> {
     const [db] = await Promise.all([this.database(), this.client]);
     return new Promise((resolve, reject) => {

@@ -25,6 +25,8 @@ export function removeStorageItem(key: string) {
 }
 
 // 同一页面和其他页面的写入走不同的事件，取消订阅时必须同时移除两种监听。
+// Local writes fire a document event and writes from other pages fire a storage event.
+// Unsubscribing must remove both listeners.
 export function onStorageChange(
   key: string,
   listener: (value: string | null) => void

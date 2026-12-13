@@ -177,6 +177,8 @@ describe("Web Locks API: navigator.locks.query method", () => {
       );
     });
     // 两个回调在不同任务中启动。等它们释放后再让测试清理当前页面。
+    // The callbacks start in separate tasks. Wait for both readers to release their locks
+    // before the test cleans up the page.
     await Promise.all(readers);
   });
 
