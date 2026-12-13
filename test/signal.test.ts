@@ -266,10 +266,10 @@ describe("Web Locks API: AbortSignal integration", () => {
       // The holder keeps the lock, so the waiter must detect the abort on a heartbeat
       // before it can acquire the lock.
       await jest.advanceTimersByTimeAsync(2000);
-      expect((await manager.query()).pending).toHaveLength(0);
       expect(await result).toEqual([
         { status: "rejected", reason: "canceled" },
       ]);
+      expect((await manager.query()).pending).toHaveLength(0);
       expect(callback).not.toHaveBeenCalled();
     } finally {
       release.resolve();
