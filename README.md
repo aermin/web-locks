@@ -67,9 +67,11 @@ import type {
 
 ## Online demo
 
-[demo link](https://ytqq5.csb.app/)
+[Open the multi-tab playground](https://www.aermin.top/web-lock-example/). The default mode runs the published release candidate. You can also select **Native Web Locks** to try the same controls with your browser’s implementation.
 
-> You could open two tabs of this API unsupported browser, operate the lock buttons to experience
+Open three tabs in the same mode. Choose **Hold shared** in the first two and **Hold exclusive** in the third. Release one reader and watch the writer stay pending. Release the other and the writer acquires the lock.
+
+[Demo source and browser tests](https://github.com/aermin/web-lock-example) · [Original CodeSandbox demo](https://ytqq5.csb.app/)
 
 ## Process
 
