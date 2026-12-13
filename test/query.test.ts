@@ -140,16 +140,19 @@ describe("Web Locks API: navigator.locks.query method", () => {
   test("query() reports pending shared locks with appropriate count", async () => {
     const webLocks = createWebLocksInstance();
     const sourceName = generateRandomId();
+    const readers: Promise<void>[] = [];
 
     await webLocks.request(sourceName, async (lock1) => {
       let lock2_acquired = false,
         lock3_acquired = false;
-      webLocks.request(sourceName, { mode: "shared" }, (lock2) => {
-        lock2_acquired = true;
-      });
-      webLocks.request(sourceName, { mode: "shared" }, (lock3) => {
-        lock3_acquired = true;
-      });
+      readers.push(
+        webLocks.request(sourceName, { mode: "shared" }, (lock2) => {
+          lock2_acquired = true;
+        }),
+        webLocks.request(sourceName, { mode: "shared" }, (lock3) => {
+          lock3_acquired = true;
+        })
+      );
 
       await webLocks.request(
         sourceName,
@@ -173,6 +176,10 @@ describe("Web Locks API: navigator.locks.query method", () => {
         }
       );
     });
+    // 两个回调在不同任务中启动。等它们释放后再让测试清理当前页面。
+    // The callbacks start in separate tasks. Wait for both readers to release their locks
+    // before the test cleans up the page.
+    await Promise.all(readers);
   });
 
   test("query() reports the same clientId for held locks from the same context", async () => {

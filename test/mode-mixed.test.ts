@@ -1,4 +1,11 @@
-import { createWebLocksInstance, LockManager } from "./helpers";
+import {
+  createWebLocksInstance,
+  defer,
+  generateRandomId,
+  LockManager,
+  trackClientConnections,
+} from "./helpers";
+import { HeartBeat } from "../src/heartBeat";
 
 describe("Web Locks API: Mixed Modes", () => {
   test("Lock requests are granted in order", async () => {
@@ -65,6 +72,136 @@ describe("Web Locks API: Mixed Modes", () => {
     });
   });
 
+  test("An exclusive request waits for the last shared holder to release", async () => {
+    const webLocks = createWebLocksInstance();
+    const name = generateRandomId();
+    const first = defer();
+    const second = defer();
+    const secondGranted = defer();
+    const log: string[] = [];
+
+    const a = webLocks.request(name, { mode: "shared" }, async () => {
+      log.push("+A");
+      await first.promise;
+      log.push("-A");
+    });
+    const b = webLocks.request(name, { mode: "shared" }, async () => {
+      log.push("+B");
+      secondGranted.resolve();
+      await second.promise;
+      log.push("-B");
+    });
+    await secondGranted.promise;
+    const c = webLocks.request(name, () => {
+      log.push("+C");
+    });
+
+    first.resolve();
+    try {
+      await a;
+      const { held, pending } = await webLocks.query();
+      expect(
+        held.filter((lock) => lock.name === name).map((lock) => lock.mode)
+      ).toEqual(["shared"]);
+      expect(pending).toContainEqual(
+        expect.objectContaining({ name, mode: "exclusive" })
+      );
+    } finally {
+      second.resolve();
+      await Promise.all([a, b, c]);
+    }
+
+    expect(log).toEqual(["+A", "+B", "-A", "-B", "+C"]);
+  });
+
+  test("Releasing a queued shared lock preserves holders of other resources", async () => {
+    const webLocks = createWebLocksInstance();
+    const name = generateRandomId();
+    const otherName = generateRandomId();
+    const blocker = defer();
+    const first = defer();
+    const second = defer();
+    const other = defer();
+
+    const initial = webLocks.request(name, () => blocker.promise);
+    const a = webLocks.request(name, { mode: "shared" }, () => first.promise);
+    const b = webLocks.request(name, { mode: "shared" }, () => second.promise);
+    const exclusive = jest.fn();
+    const c = webLocks.request(name, exclusive);
+    const d = webLocks.request(otherName, () => other.promise);
+    const stateAfterA = a.then(() => webLocks.query());
+    const requests = Promise.all([initial, a, b, c, d]);
+
+    blocker.resolve();
+    first.resolve();
+    try {
+      const { held } = await stateAfterA;
+      expect(
+        held.filter((lock) => lock.name === name).map((lock) => lock.mode)
+      ).toEqual(["shared"]);
+      expect(held).toContainEqual(expect.objectContaining({ name: otherName }));
+      expect(exclusive).not.toHaveBeenCalled();
+    } finally {
+      second.resolve();
+      other.resolve();
+      await requests;
+    }
+    expect(exclusive).toHaveBeenCalledTimes(1);
+  });
+
+  test("Cleaning a stale client preserves the exclusive request while another client holds a shared lock", async () => {
+    jest.useFakeTimers();
+    const disconnect = trackClientConnections();
+    jest.spyOn(HeartBeat.prototype, "start").mockImplementationOnce(() => {});
+    jest.spyOn(HeartBeat.prototype, "detect").mockImplementationOnce(() => {});
+    const staleClient = createWebLocksInstance();
+    const activeClient = new LockManager();
+    const name = generateRandomId();
+    const stale = defer();
+    const active = defer();
+    const exclusive = jest.fn();
+
+    const staleRequest = staleClient.request(
+      name,
+      { mode: "shared" },
+      () => stale.promise
+    );
+    const {
+      held: [staleLock],
+    } = await staleClient.query();
+    const activeRequest = activeClient.request(
+      name,
+      { mode: "shared" },
+      () => active.promise
+    );
+    const exclusiveRequest = activeClient.request(name, exclusive);
+    const requests = Promise.allSettled([
+      staleRequest,
+      activeRequest,
+      exclusiveRequest,
+    ]);
+
+    try {
+      const before = await activeClient.query();
+      expect(before.held).toHaveLength(2);
+      expect(before.pending).toHaveLength(1);
+      disconnect(staleLock.clientId);
+      await jest.advanceTimersByTimeAsync(4000);
+      await expect(staleRequest).rejects.toMatchObject({ name: "AbortError" });
+      const { held, pending } = await activeClient.query();
+      expect(held).toEqual(
+        before.held.filter((lock) => lock.clientId !== staleLock.clientId)
+      );
+      expect(pending).toEqual(before.pending);
+      expect(exclusive).not.toHaveBeenCalled();
+    } finally {
+      stale.resolve();
+      active.resolve();
+      await requests;
+    }
+    expect(exclusive).toHaveBeenCalledTimes(1);
+  });
+
   test.each([
     { queued: false, fails: false },
     { queued: true, fails: false },
@@ -72,52 +209,44 @@ describe("Web Locks API: Mixed Modes", () => {
   ])(
     "Releasing one shared lock preserves other locks (queued: $queued, fails: $fails)",
     async ({ queued, fails }) => {
-      jest.useFakeTimers();
-      try {
-        const webLocks = createWebLocksInstance();
-        const queueName = queued ? "queued-readers" : "immediate-readers";
-        const syncName = `${queueName}-sync`;
-        const callbackError = new Error("Reader failed");
-        let releaseFirst!: () => void;
-        let releaseOthers!: () => void;
-        const firstWork = new Promise<void>((resolve) => {
-          releaseFirst = resolve;
-        });
-        const otherWork = new Promise<void>((resolve) => {
-          releaseOthers = resolve;
-        });
-
-        if (queued) {
-          // Both readers will be granted from the queue when this lock ends.
-          void webLocks.request(queueName, () => {});
-        }
-        const firstReader = webLocks
-          .request(queueName, { mode: "shared" }, async () => {
-            await firstWork;
-            if (fails) throw callbackError;
-            return "read";
-          })
-          .then(
-            (value) => ({ value }),
-            (error) => ({ error })
-          );
-        const secondReader = webLocks.request(
-          queueName,
-          { mode: "shared" },
-          () => otherWork
+      const webLocks = createWebLocksInstance();
+      const queueName = queued ? "queued-readers" : "immediate-readers";
+      const syncName = `${queueName}-sync`;
+      const callbackError = new Error("Reader failed");
+      const blocker = defer();
+      const first = defer();
+      const others = defer();
+      const initial = queued
+        ? webLocks.request(queueName, () => blocker.promise)
+        : Promise.resolve();
+      const firstReader = webLocks
+        .request(queueName, { mode: "shared" }, async () => {
+          await first.promise;
+          if (fails) throw callbackError;
+          return "read";
+        })
+        .then(
+          (value) => ({ value }),
+          (error) => ({ error })
         );
-        const independentLock = webLocks
-          .request(syncName, () => otherWork)
-          .catch((error) => error);
-        const writer = webLocks.request(queueName, (lock) => lock?.mode);
-        await jest.advanceTimersByTimeAsync(0);
+      const secondReader = webLocks.request(
+        queueName,
+        { mode: "shared" },
+        () => others.promise
+      );
+      const independentLock = webLocks.request(syncName, () => others.promise);
+      const writer = webLocks.request(queueName, (lock) => lock?.mode);
 
-        releaseFirst();
+      try {
+        const before = await webLocks.query();
+        expect(before.pending.map((lock) => lock.mode)).toEqual(
+          queued ? ["shared", "shared", "exclusive"] : ["exclusive"]
+        );
+        blocker.resolve();
+        await initial;
+        first.resolve();
         const firstResult = await firstReader;
         const { held, pending } = await webLocks.query();
-
-        releaseOthers();
-        await secondReader;
 
         expect(firstResult).toEqual(
           fails ? { error: callbackError } : { value: "read" }
@@ -131,15 +260,25 @@ describe("Web Locks API: Mixed Modes", () => {
           ])
         );
         expect(pending).toMatchObject([{ name: queueName, mode: "exclusive" }]);
-        await expect(independentLock).resolves.toBeUndefined();
-        await expect(writer).resolves.toBe("exclusive");
-        await expect(webLocks.query()).resolves.toEqual({
-          held: [],
-          pending: [],
-        });
       } finally {
-        jest.useRealTimers();
+        blocker.resolve();
+        first.resolve();
+        others.resolve();
+        await Promise.allSettled([
+          initial,
+          firstReader,
+          secondReader,
+          independentLock,
+          writer,
+        ]);
       }
+      await expect(secondReader).resolves.toBeUndefined();
+      await expect(independentLock).resolves.toBeUndefined();
+      await expect(writer).resolves.toBe("exclusive");
+      await expect(webLocks.query()).resolves.toEqual({
+        held: [],
+        pending: [],
+      });
     }
   );
 
@@ -159,6 +298,9 @@ describe("Web Locks API: Mixed Modes", () => {
       }
     );
 
+    expect((await webLocks.query()).pending).toMatchObject([
+      { name: "queued-reader-error", mode: "shared" },
+    ]);
     release();
     await expect(reader).rejects.toBe(failure);
     await expect(webLocks.query()).resolves.toEqual({ held: [], pending: [] });
@@ -167,30 +309,50 @@ describe("Web Locks API: Mixed Modes", () => {
 
   test("A heartbeat check preserves a newly registered client's lock", async () => {
     jest.useFakeTimers();
-    try {
-      const observer = createWebLocksInstance();
-      await jest.advanceTimersByTimeAsync(1500);
+    const observer = createWebLocksInstance();
+    const release = defer();
+    const observing = observer.request("observer", () => release.promise);
+    await observer.query();
+    await jest.advanceTimersByTimeAsync(1500);
 
-      const owner = new LockManager();
-      let release!: () => void;
-      const work = new Promise<void>((resolve) => {
-        release = resolve;
+    const owner = new LockManager();
+    const writes = jest.spyOn(Storage.prototype, "setItem");
+    const held = owner.request("startup", () => release.promise);
+    try {
+      const snapshot = await owner.query();
+      const ownerId = snapshot.held.find(
+        (lock) => lock.name === "startup"
+      )!.clientId;
+      expect(localStorage.getItem(ownerId)).toBe(String(Date.now()));
+      expect(writes.mock.calls.filter(([key]) => key === ownerId)).toHaveLength(
+        1
+      );
+
+      // 观察方持有另一把锁，它的检测定时器会在新客户端首次定时写入前读取心跳。
+      // The observer holds another lock. Its timer reads the new client's heartbeat
+      // before that client's first scheduled heartbeat write.
+      const observed = defer();
+      const getItem = Storage.prototype.getItem;
+      jest.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+        this: Storage,
+        key
+      ) {
+        if (key === ownerId) observed.resolve();
+        return getItem.call(this, key);
       });
-      const held = owner.request("startup", () => work).catch((error) => error);
       await jest.advanceTimersByTimeAsync(500);
+      await observed.promise;
 
       const contender = observer.request(
         "startup",
         { ifAvailable: true },
         Boolean
       );
-      await jest.advanceTimersByTimeAsync(0);
       await expect(contender).resolves.toBe(false);
-
-      release();
-      await expect(held).resolves.toBeUndefined();
     } finally {
-      jest.useRealTimers();
+      release.resolve();
+      await Promise.all([observing, held]);
     }
+    await expect(held).resolves.toBeUndefined();
   });
 });
