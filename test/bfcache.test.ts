@@ -76,6 +76,7 @@ describe("Web Locks API: BFCache lifecycle", () => {
       key: "$navigator.locks-test-client",
     });
     heartBeat.start();
+    jest.mocked(localStorage.setItem).mockClear();
 
     dispatchPageHide(true);
     jest.advanceTimersByTime(1000);
@@ -94,6 +95,7 @@ describe("Web Locks API: BFCache lifecycle", () => {
       key: "$navigator.locks-test-client",
     });
     heartBeat.start();
+    jest.mocked(localStorage.setItem).mockClear();
 
     dispatchPageHide(false);
     jest.advanceTimersByTime(1000);

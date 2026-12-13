@@ -25,6 +25,7 @@ export class HeartBeat {
   }
 
   start() {
+    this._setLocalTime();
     this._heartBeatIntervalId = setInterval(() => {
       if (typeof window !== "undefined") {
         this._setLocalTime();
