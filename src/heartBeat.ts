@@ -17,15 +17,16 @@ export class HeartBeat {
     this._key = key;
     this._heartBeatIntervalTime = heartBeatIntervalTime;
     this._heartBeatDetectIntervalTime = heartBeatDetectIntervalTime;
+  }
+
+  // 首次写入成功后才注册监听和定时器，存储受限时可在下一次申请中重试。
+  start() {
+    this._setLocalTime();
     window.addEventListener("pagehide", (event) => {
       if (!event.persisted) {
         this.destroy();
       }
     });
-  }
-
-  start() {
-    this._setLocalTime();
     this._heartBeatIntervalId = setInterval(() => {
       if (typeof window !== "undefined") {
         this._setLocalTime();

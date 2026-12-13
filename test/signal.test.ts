@@ -1,4 +1,4 @@
-import { createWebLocksInstance, generateRandomId } from "./helpers";
+import { createWebLocksInstance, defer, generateRandomId } from "./helpers";
 
 function makePromiseAndResolveFunc(): any[] {
   let resolve;
@@ -86,9 +86,8 @@ describe("Web Locks API: AbortSignal integration", () => {
     const sourceName = generateRandomId();
 
     // Grab a lock and hold it until this subtest completes.
-    let resolve;
-    const never_settled = new Promise((res) => (resolve = res));
-    webLocks.request(sourceName, (lock) => never_settled);
+    const release = defer();
+    const blocker = webLocks.request(sourceName, () => release.promise);
 
     const controller = new AbortController();
 
@@ -118,6 +117,37 @@ describe("Web Locks API: AbortSignal integration", () => {
       "message",
       "The operation was aborted."
     );
+    release.resolve();
+    await blocker;
+    expect(await webLocks.query()).toEqual({ held: [], pending: [] });
+  });
+
+  test("Aborting an exclusive waiter unblocks a shared waiter while the shared holder remains", async () => {
+    const webLocks = createWebLocksInstance();
+    const name = generateRandomId();
+    const controller = new AbortController();
+    // 在共享回调返回前等待第二个共享请求，以验证取消操作本身会推进队列。
+    await webLocks.request(name, { mode: "shared" }, async () => {
+      const callback = jest.fn();
+      const writer = webLocks.request(
+        name,
+        { signal: controller.signal },
+        callback
+      );
+      const reader = webLocks.request(
+        name,
+        { mode: "shared" },
+        (lock) => lock?.name
+      );
+      const pending = (await webLocks.query()).pending.filter(
+        (lock) => lock.name === name
+      );
+      expect(pending.map((lock) => lock.mode)).toEqual(["exclusive", "shared"]);
+      controller.abort(null);
+      await expect(writer).rejects.toBeNull();
+      expect(await reader).toBe(name);
+      expect(callback).not.toHaveBeenCalled();
+    });
   });
 
   test("Abort after a timeout", async () => {
@@ -125,9 +155,8 @@ describe("Web Locks API: AbortSignal integration", () => {
     const sourceName = generateRandomId();
 
     // Grab a lock and hold it until this subtest completes.
-    let resolve;
-    const never_settled = new Promise((res) => (resolve = res));
-    webLocks.request(sourceName, (lock) => never_settled);
+    const release = defer();
+    const blocker = webLocks.request(sourceName, () => release.promise);
 
     const controller = new AbortController();
 
@@ -160,6 +189,9 @@ describe("Web Locks API: AbortSignal integration", () => {
       "message",
       "The operation was aborted."
     );
+    release.resolve();
+    await blocker;
+    expect(await webLocks.query()).toEqual({ held: [], pending: [] });
   });
 
   test("Signal that is not aborted", async () => {
